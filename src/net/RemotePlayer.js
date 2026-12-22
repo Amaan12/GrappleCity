@@ -1,0 +1,310 @@
+import * as THREE from 'three';
+import { GrappleGunAI } from '../grappling/GrappleGunAI.js';
+import { GrapplingRopeAI } from '../grappling/GrapplingRopeAI.js';
+import { createBallTexture } from '../city/textures.js';
+
+export const REMOTE_PALETTE = [
+  { name: 'Cyan', primary: 0x06b6d4, accent: '#67e8f9', rope: 0x67e8f9 },
+  { name: 'Emerald', primary: 0x10b981, accent: '#6ee7b7', rope: 0x6ee7b7 },
+  { name: 'Magenta', primary: 0xd946ef, accent: '#f0abfc', rope: 0xf0abfc },
+  { name: 'Gold', primary: 0xeab308, accent: '#fde047', rope: 0xfde047 },
+  { name: 'Indigo', primary: 0x6366f1, accent: '#a5b4fc', rope: 0xa5b4fc },
+  { name: 'Rose', primary: 0xf43f5e, accent: '#fda4af', rope: 0xfda4af },
+  { name: 'Lime', primary: 0x84cc16, accent: '#bef264', rope: 0xbef264 },
+  { name: 'Orange', primary: 0xf97316, accent: '#fdba74', rope: 0xfdba74 },
+];
+
+/**
+ * Visual & interpolated representation of a remote human player in multiplayer.
+ * Reuses GrappleGunAI + GrapplingRopeAI for live wavy grappling ropes.
+ */
+export class RemotePlayer {
+  constructor(scene, id, name = 'PLAYER', colorIndex = 0) {
+    this.scene = scene;
+    this.id = id;
+    this.isRemote = true;
+    this.name = String(name || 'PLAYER').trim().toUpperCase().slice(0, 12) || 'PLAYER';
+    this.colorIndex = colorIndex % REMOTE_PALETTE.length;
+    this.palette = REMOTE_PALETTE[this.colorIndex];
+    this.radius = 0.72;
+
+    this.position = new THREE.Vector3(0, 16, 0);
+    this.targetPosition = new THREE.Vector3(0, 16, 0);
+    this.velocity = new THREE.Vector3();
+    this.targetVelocity = new THREE.Vector3();
+    this.yaw = 0;
+    this.pitch = 0;
+    this.hp = 100;
+    this.maxHp = 100;
+    this.alive = true;
+    this.kills = 0;
+    this.deaths = 0;
+    this.weapon = 'rail';
+    this.lastPoseAt = performance.now();
+    this.hitFlashTimer = 0;
+    this.hasReceivedPose = false;
+
+    this.swordSwingAge = -1;
+    this.swordSwingDir = 1;
+
+    // Clearcoat ceramic ball matching local player size & sheen
+    this._tex = createBallTexture(this.palette.primary, this.palette.accent, true);
+    this.material = new THREE.MeshPhysicalMaterial({
+      map: this._tex.map,
+      roughnessMap: this._tex.roughnessMap,
+      roughness: 0.36,
+      metalness: 0.22,
+      clearcoat: 0.8,
+      clearcoatRoughness: 0.12,
+      envMapIntensity: 1.4,
+      emissive: 0x000000,
+      emissiveIntensity: 0,
+    });
+
+    this.root = new THREE.Group();
+    this.ballMesh = new THREE.Mesh(new THREE.SphereGeometry(this.radius, 28, 20), this.material);
+    this.ballMesh.castShadow = true;
+    this.ballMesh.receiveShadow = true;
+    this.root.add(this.ballMesh);
+
+    // Subtle crisp halo ring so real players stand out clearly from bots
+    const haloGeo = new THREE.TorusGeometry(this.radius + 0.18, 0.04, 8, 28);
+    haloGeo.rotateX(Math.PI / 2);
+    this.haloMesh = new THREE.Mesh(
+      haloGeo,
+      new THREE.MeshBasicMaterial({
+        color: this.palette.rope,
+        transparent: true,
+        opacity: 0.78,
+        depthWrite: false,
+      })
+    );
+    this.root.add(this.haloMesh);
+
+    this.gunTip = new THREE.Object3D();
+    this.root.add(this.gunTip);
+
+    // Floating callsign + HP bar sprite
+    this._tagCanvas = document.createElement('canvas');
+    this._tagCanvas.width = 256;
+    this._tagCanvas.height = 72;
+    this._tagCtx = this._tagCanvas.getContext('2d');
+    this._tagTex = new THREE.CanvasTexture(this._tagCanvas);
+    this._tagTex.minFilter = THREE.LinearFilter;
+    this._tagSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: this._tagTex,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+      })
+    );
+    this._tagSprite.position.set(0, this.radius + 1.05, 0);
+    this._tagSprite.scale.set(3.8, 1.07, 1);
+    this._tagSprite.renderOrder = 10;
+    this.root.add(this._tagSprite);
+    this._redrawTag(true);
+
+    this.scene.add(this.root);
+
+    // 3D sword slash rig
+    this.swordPivot = new THREE.Group();
+    this.swordPivot.visible = false;
+    const bladeGeo = new THREE.BoxGeometry(0.11, 0.045, 4.6);
+    bladeGeo.translate(0, 0, 2.7);
+    this.swordBlade = new THREE.Mesh(
+      bladeGeo,
+      new THREE.MeshBasicMaterial({ color: this.palette.rope, transparent: true, opacity: 0.95 })
+    );
+    const arcGeo = new THREE.RingGeometry(1.6, 4.9, 22, 1, -Math.PI * 0.42, Math.PI * 0.84);
+    arcGeo.rotateX(-Math.PI / 2);
+    arcGeo.rotateY(-Math.PI / 2);
+    this.swordArc = new THREE.Mesh(
+      arcGeo,
+      new THREE.MeshBasicMaterial({
+        color: this.palette.rope,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.65,
+        depthWrite: false,
+      })
+    );
+    this.swordPivot.add(this.swordBlade, this.swordArc);
+    this.scene.add(this.swordPivot);
+
+    // Grapple rope visual
+    this.grappleGun = new GrappleGunAI(this.gunTip);
+    this.ropeVisual = new GrapplingRopeAI(this.scene, this.grappleGun, this.palette.rope);
+
+    this._lastTagHp = -1;
+    this._lastTagName = '';
+    this._tmpTarget = new THREE.Vector3();
+    this._tmpNormal = new THREE.Vector3(0, 1, 0);
+    this._tmpDummyCfg = { maxDistanceRatio: 0.68, minDistanceRatio: 0.12 };
+  }
+
+  setName(name) {
+    const clean = String(name || 'PLAYER').trim().toUpperCase().slice(0, 12) || 'PLAYER';
+    if (clean !== this.name) {
+      this.name = clean;
+      this._redrawTag(true);
+    }
+  }
+
+  _redrawTag(force = false) {
+    const roundedHp = Math.ceil(Math.max(0, this.hp));
+    if (!force && roundedHp === this._lastTagHp && this.name === this._lastTagName) return;
+    this._lastTagHp = roundedHp;
+    this._lastTagName = this.name;
+
+    const ctx = this._tagCtx;
+    const w = this._tagCanvas.width;
+    const h = this._tagCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    // Dark translucent pill
+    ctx.fillStyle = 'rgba(10, 15, 24, 0.72)';
+    const pillW = Math.min(w - 16, Math.max(108, this.name.length * 18 + 38));
+    const pillX = (w - pillW) / 2;
+    ctx.beginPath();
+    ctx.roundRect(pillX, 8, pillW, 44, 10);
+    ctx.fill();
+
+    // Accent top stripe
+    ctx.fillStyle = this.palette.accent;
+    ctx.fillRect(pillX + 10, 8, pillW - 20, 3);
+
+    // Name text
+    ctx.font = '600 22px Barlow, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(this.name, w / 2, 29);
+
+    // Tiny HP bar
+    const barW = pillW - 24;
+    const barX = (w - barW) / 2;
+    const pct = Math.max(0, Math.min(1, this.hp / Math.max(1, this.maxHp)));
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.2)';
+    ctx.fillRect(barX, 43, barW, 4);
+    ctx.fillStyle = pct <= 0.25 ? '#ef4444' : pct <= 0.55 ? '#f59e0b' : this.palette.accent;
+    ctx.fillRect(barX, 43, barW * pct, 4);
+
+    this._tagTex.needsUpdate = true;
+  }
+
+  applyPose(pkt, maxHp = 100) {
+    if (!pkt) return;
+    this.maxHp = maxHp;
+    if (pkt.px !== undefined) {
+      this.targetPosition.set(pkt.px, pkt.py, pkt.pz);
+      if (!this.hasReceivedPose || this.position.distanceToSquared(this.targetPosition) > 45 * 45) {
+        this.position.copy(this.targetPosition);
+        this.root.position.copy(this.position);
+      }
+      this.hasReceivedPose = true;
+    }
+    if (pkt.vx !== undefined) {
+      this.targetVelocity.set(pkt.vx, pkt.vy, pkt.vz);
+    }
+    if (pkt.y !== undefined) this.yaw = pkt.y;
+    if (pkt.p !== undefined) this.pitch = pkt.p;
+    if (pkt.hp !== undefined) this.hp = pkt.hp;
+    if (pkt.a !== undefined) this.alive = Boolean(pkt.a);
+    if (pkt.k !== undefined) this.kills = pkt.k;
+    if (pkt.d !== undefined) this.deaths = pkt.d;
+    if (pkt.w) this.weapon = pkt.w;
+    if (pkt.n) this.setName(pkt.n);
+
+    if (pkt.g && pkt.gx !== undefined) {
+      this._tmpTarget.set(pkt.gx, pkt.gy, pkt.gz);
+      if (!this.grappleGun.isGrappling()) {
+        this.grappleGun.startGrapple(this.position, this._tmpTarget, this._tmpNormal, this._tmpDummyCfg);
+      } else {
+        this.grappleGun.grapplePoint.copy(this._tmpTarget);
+      }
+    } else if (this.grappleGun.isGrappling()) {
+      this.grappleGun.stopGrapple();
+    }
+
+    this.lastPoseAt = performance.now();
+    this._redrawTag();
+  }
+
+  triggerHitFlash() {
+    this.hitFlashTimer = 0.12;
+  }
+
+  triggerSwordSlash(pos, dir) {
+    this.swordSwingAge = 0;
+    this.swordSwingDir = -this.swordSwingDir;
+    this.swordPivot.position.set(pos.x, pos.y, pos.z);
+    this._tmpTarget.set(pos.x + dir.x, pos.y + dir.y, pos.z + dir.z);
+    this.swordPivot.lookAt(this._tmpTarget);
+    this.swordPivot.rotateZ(this.swordSwingDir > 0 ? 0.38 : -0.38);
+    this.swordPivot.visible = true;
+  }
+
+  update(dt, ropeConfig) {
+    this.root.visible = this.alive && this.hasReceivedPose;
+    if (!this.alive || !this.hasReceivedPose) {
+      this.grappleGun.stopGrapple();
+      this.ropeVisual.update(dt, ropeConfig);
+      this.swordPivot.visible = false;
+      return;
+    }
+
+    // Light dead-reckoning extrapolation capped at 120ms for silky smooth swinging
+    const staleness = Math.min(0.12, (performance.now() - this.lastPoseAt) / 1000);
+    this.velocity.lerp(this.targetVelocity, Math.min(1, dt * 16));
+    this._tmpTarget.copy(this.targetPosition).addScaledVector(this.targetVelocity, staleness * 0.65);
+
+    const alpha = Math.min(1, dt * 18);
+    this.position.lerp(this._tmpTarget, alpha);
+    this.root.position.copy(this.position);
+
+    const spd = this.velocity.length();
+    if (spd > 0.3) {
+      this.ballMesh.rotation.x -= ((this.velocity.z * dt) / this.radius) * 0.45;
+      this.ballMesh.rotation.z += ((this.velocity.x * dt) / this.radius) * 0.45;
+    }
+    this.haloMesh.rotation.z += dt * 1.4;
+
+    if (this.hitFlashTimer > 0) {
+      this.hitFlashTimer -= dt;
+      this.material.emissive.setHex(0xffffff);
+      this.material.emissiveIntensity = 0.7 * Math.max(0, this.hitFlashTimer / 0.12);
+    } else {
+      this.material.emissiveIntensity = 0;
+    }
+
+    this.ropeVisual.update(dt, ropeConfig);
+
+    if (this.swordSwingAge >= 0) {
+      const dur = 0.22;
+      this.swordSwingAge += dt;
+      const t = this.swordSwingAge / dur;
+      if (t >= 1) {
+        this.swordSwingAge = -1;
+        this.swordPivot.visible = false;
+      } else {
+        this.swordPivot.position.copy(this.position);
+        this.swordBlade.rotation.y = (t - 0.5) * 2.4 * this.swordSwingDir;
+        this.swordArc.scale.setScalar(0.75 + t * 0.55);
+        this.swordArc.material.opacity = (1 - t) * 0.72;
+        this.swordBlade.material.opacity = 1 - t;
+      }
+    }
+  }
+
+  dispose() {
+    this.ropeVisual.dispose();
+    this.scene.remove(this.swordPivot);
+    this.scene.remove(this.root);
+    this.material.dispose();
+    this.haloMesh.material.dispose();
+    this.haloMesh.geometry.dispose();
+    this._tagTex.dispose();
+    this._tagSprite.material.dispose();
+  }
+}

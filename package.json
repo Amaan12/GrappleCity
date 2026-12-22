@@ -1,0 +1,21 @@
+{
+  "name": "grapple-city-threejs",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "bin": {
+    "grapplecity-relay": "./relay.mjs"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "relay": "node ./relay.mjs"
+  },
+  "dependencies": {
+    "three": "^0.174.0"
+  },
+  "devDependencies": {
+    "vite": "^6.2.0"
+  }
+}

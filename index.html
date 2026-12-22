@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GrappleCity</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Barlow:wght@200;300;400;500&family=Rajdhani:wght@300;400;500&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <canvas id="scene-canvas"></canvas>
+
+    <!-- Damage edge vignette flash -->
+    <div id="damage-flash" class="damage-flash"></div>
+
+    <!-- Ultra-minimalist hairline crosshair (only shown during active Chase play) -->
+    <div id="crosshair" class="crosshair hidden">
+      <span class="ch-dot"></span>
+      <span class="ch-hit" id="ch-hit"></span>
+    </div>
+
+    <!-- Boxless minimalist live HUD (ScoutHunterThreejs style, adaptive light/dark ink) -->
+    <div id="hud" class="hidden">
+      <div class="hud-top-left">
+        <div id="hud-fps" class="hud-fps"><span id="stat-fps">60</span> FPS</div>
+        <div id="hud-net-pill" class="hud-net-pill hidden">OFFLINE</div>
+        <div id="kill-feed" class="kill-feed"></div>
+      </div>
+
+      <div id="hud-top-right" class="hud-top-right">
+        <div class="stat-item">
+          <small>ALIVE</small>
+          <strong><span id="stat-alive">15</span>/<span id="stat-bots">15</span></strong>
+        </div>
+        <div class="stat-item">
+          <small>ELIMS</small>
+          <strong id="stat-kills">0</strong>
+        </div>
+        <div class="stat-item stat-mode">
+          <small>MODE</small>
+          <strong id="brand-mode-tag">ARENA</strong>
+        </div>
+        <button id="btn-hud-settings" class="hud-action-link" type="button" title="Settings (Tab)">
+          SETTINGS
+        </button>
+        <button id="btn-hud-menu" class="hud-action-link" type="button" title="Menu (Esc)">
+          MENU
+        </button>
+      </div>
+
+      <!-- Minimalist bottom-left HP & active weapon readout -->
+      <div id="player-hud" class="player-hud">
+        <div class="vital-row">
+          <span id="player-hp-val">100</span>
+          <small>HP</small>
+          <span class="vital-sep">·</span>
+          <span id="active-weapon-label" class="vital-wep">RAIL</span>
+        </div>
+        <div class="hp-track">
+          <div id="player-hp-fill" class="hp-fill"></div>
+        </div>
+        <div id="player-respawn-msg" class="respawn-msg hidden">RESPAWNING 2.5S</div>
+        <!-- Only visible when deprecated Rifle is manually enabled in Settings -->
+        <div id="weapon-switch-row" class="weapon-switch-row hidden">
+          <button id="btn-wep-rifle" class="wep-link" type="button">1 RIFLE</button>
+          <button id="btn-wep-sniper" class="wep-link active" type="button">2 SNIPER</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Minimalist Main Menu floating over the live animated city (never paused) -->
+    <main id="main-menu" class="main-menu">
+      <div class="menu-inner">
+        <div class="menu-eyebrow">THREE.JS · PHYSICS PLAYGROUND</div>
+        <h1 class="menu-title">GRAPPLE CITY</h1>
+
+        <!-- 2 Modes: Single Player with Bots | Multiplayer (Online P2P) -->
+        <div class="mode-section">
+          <div class="loadout-label">GAME MODE</div>
+          <div class="mode-grid" role="tablist">
+            <button id="menu-mode-solo" class="mode-btn active" type="button" data-playmode="solo">
+              <span class="mode-name">SINGLE PLAYER</span>
+              <span class="mode-desc">Solo vs AI bots</span>
+            </button>
+            <button id="menu-mode-mp" class="mode-btn" type="button" data-playmode="mp">
+              <span class="mode-name">MULTIPLAYER</span>
+              <span class="mode-desc">WebRTC P2P · Up to 8P</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Single Player compact bot slider -->
+        <div id="solo-lobby-box" class="lobby-card">
+          <div class="mp-slider-row">
+            <div class="mp-slider-label">
+              <span>BOTS IN MATCH</span>
+              <span id="solo-bot-count-val" class="mono">15</span>
+            </div>
+            <input id="solo-bot-count-slider" type="range" min="0" max="24" step="1" value="15" />
+          </div>
+        </div>
+
+        <!-- Multiplayer P2P Panel (exact same WebRTC + settings as RealTableTennis) -->
+        <section id="mp-lobby-box" class="lobby-card mp-panel hidden" aria-label="Online P2P Multiplayer">
+          <div class="mp-header">
+            <span class="mp-title">ONLINE P2P</span>
+            <div class="net-head-right">
+              <span class="net-pill" id="net-status-badge">Offline</span>
+              <button id="ice-btn" class="mini-btn" type="button" title="Configure custom ICE / TURN servers">ICE</button>
+            </div>
+          </div>
+
+          <div class="net-id-row">
+            <input id="callsign-input" type="text" maxlength="12" placeholder="Callsign" autocomplete="off" spellcheck="false" />
+            <select id="relay-select" title="Signaling / Relay">
+              <option value="nostr" selected>Nostr</option>
+              <option value="mqtt">MQTT</option>
+              <option value="torrent">Torrent</option>
+              <option value="ws">Local WS</option>
+            </select>
+          </div>
+
+          <div id="ws-relay-box" class="ws-relay-box hidden">
+            <div class="room-meta-row">
+              <span class="hint-text">Run on Host PC:</span>
+              <button id="copy-ws-cmd-btn" class="mini-btn" type="button" title="Copy terminal command">Copy Command</button>
+            </div>
+            <code id="ws-cmd-text" class="ws-cmd-code">npx --yes github:Amaan12/GrappleCity</code>
+            <input id="ws-url-input" type="text" placeholder="wss://...trycloudflare.com or ws://127.0.0.1:8787" autocomplete="off" spellcheck="false" />
+          </div>
+
+          <div class="mp-toggles">
+            <label class="mp-toggle-row" id="force-turn-row" for="force-turn-toggle" title="Force WebRTC traffic through TURN relay only (otherwise tries direct P2P/STUN first)">
+              <span>Only TURN Relay</span>
+              <input id="force-turn-toggle" type="checkbox" />
+            </label>
+          </div>
+
+          <div class="mp-slider-row" id="ping-sim-row" title="Adds simulated round-trip ping (+ms) for Host and Guests">
+            <div class="mp-slider-label">
+              <span>Ping Sim (Host)</span>
+              <span id="ping-sim-val" class="mono">+0 ms</span>
+            </div>
+            <input id="ping-sim-slider" type="range" min="0" max="200" step="5" value="0" />
+          </div>
+
+          <div class="mp-slider-row" id="mp-bot-row" title="Host can adjust bots in the match live (0 = pure PvP)">
+            <div class="mp-slider-label">
+              <span>Bots in Match</span>
+              <span id="mp-bot-count-val" class="mono">15</span>
+            </div>
+            <input id="mp-bot-count-slider" type="range" min="0" max="24" step="1" value="15" />
+          </div>
+
+          <div id="lobby-controls" class="p2p-actions">
+            <button id="host-room-btn" class="mp-primary-btn" type="button">HOST ROOM</button>
+            <div class="join-row">
+              <input id="room-code-input" type="text" maxlength="12" placeholder="CODE" autocomplete="off" spellcheck="false" />
+              <button id="join-room-btn" class="mp-secondary-btn" type="button">JOIN</button>
+            </div>
+          </div>
+
+          <div id="room-active-box" class="room-box hidden">
+            <div class="room-code-row">
+              <span class="muted">Room</span>
+              <strong id="room-code-display" class="room-code">-----</strong>
+              <button id="copy-code-btn" class="mini-btn" type="button" title="Copy invite URL">Copy URL</button>
+            </div>
+            <div class="room-meta-row">
+              <span class="muted" id="sidebar-nat">NAT: --</span>
+              <span id="sidebar-ping" class="mono">-- ms</span>
+            </div>
+            <div class="room-meta-row">
+              <span class="muted">Packets</span>
+              <span id="sidebar-rate" class="mono">0↑ / 0↓ pps</span>
+            </div>
+            <div class="room-meta-row">
+              <span class="muted">Bandwidth</span>
+              <span id="sidebar-bw" class="mono">0.0↑ / 0.0↓ KB/s</span>
+            </div>
+            <div class="room-meta-row">
+              <span class="muted">Session Data</span>
+              <span id="sidebar-total-bw" class="mono">0.00 MB</span>
+            </div>
+            <div id="player-ping-list" class="player-ping-list"></div>
+            <button id="leave-room-btn" class="mp-danger-btn" type="button">Leave Room</button>
+          </div>
+
+          <div id="ice-drawer" class="ice-drawer hidden">
+            <div class="hint-text">Custom <code>iceServers</code> JSON or TURN URL (saved locally):</div>
+            <textarea id="ice-textarea" rows="2" placeholder='[{"urls":"turn:host:3478","username":"...","credential":"..."}] or https://.../turn/credentials'></textarea>
+            <div class="room-meta-row">
+              <span id="ice-msg" class="hint-text"></span>
+              <button id="ice-save-btn" class="mini-btn" type="button">Save ICE</button>
+            </div>
+          </div>
+        </section>
+
+        <div class="loadout-section">
+          <div class="loadout-label">SELECT SNIPER</div>
+          <div class="loadout-grid">
+            <button id="menu-sniper-rail" class="loadout-btn active" type="button" data-sniper="rail">
+              <span class="loadout-name">RAIL</span>
+              <span class="loadout-desc">Energy beam · thunder</span>
+            </button>
+            <button id="menu-sniper-kinetic" class="loadout-btn" type="button" data-sniper="kinetic">
+              <span class="loadout-name">KINETIC</span>
+              <span class="loadout-desc">Hitscan needle · FPS crack</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="menu-actions">
+          <button id="btn-play" class="menu-btn primary" type="button">PLAY</button>
+          <button id="btn-open-settings" class="menu-btn secondary" type="button">SETTINGS</button>
+        </div>
+
+        <!-- Controls ONLY appear on the Main Menu -->
+        <div class="menu-controls">
+          <div class="ctrl-line"><span>WASD</span> Move &nbsp;·&nbsp; <span>SPACE</span> Jump &nbsp;·&nbsp; <span>V</span> Look Behind</div>
+          <div class="ctrl-line"><span>RMB / E</span> Grapple &nbsp;·&nbsp; <span>LMB</span> Fire &nbsp;·&nbsp; <span>F</span> Sword &nbsp;·&nbsp; <span>TAB</span> Settings &nbsp;·&nbsp; <span>ESC</span> Menu</div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Network notice banner -->
+    <div id="net-banner" class="net-banner hidden">
+      <div class="net-banner-card">
+        <div class="net-banner-kicker">MULTIPLAYER NOTICE</div>
+        <p id="net-banner-msg">Connection notice</p>
+        <div class="net-banner-actions">
+          <button id="net-banner-retry" class="mp-primary-btn hidden" type="button">Retry</button>
+          <button id="net-banner-solo" class="mp-secondary-btn" type="button">Single Player</button>
+          <button id="net-banner-host" class="mp-secondary-btn hidden" type="button">Host New</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Collapsible Right-hand Settings Drawer (toggle anytime with Tab!) -->
+    <aside id="control-panel" class="control-panel collapsed">
+      <div class="panel-header">
+        <div>
+          <h2>Settings</h2>
+          <p id="panel-subtitle">Modes, loadout, AI, raycast &amp; city</p>
+        </div>
+        <button id="btn-panel-close" class="icon-btn" type="button" title="Close Settings (Tab)">✕</button>
+      </div>
+
+      <div id="guest-lock-banner" class="guest-lock-banner hidden">
+        Connected as Guest — Host controls match settings. Local audio, mouse &amp; gizmos remain unlocked.
+      </div>
+
+      <div class="panel-tabs" role="tablist">
+        <button class="tab-btn active" data-tab="combat" role="tab" type="button">Game</button>
+        <button class="tab-btn" data-tab="bots" role="tab" type="button">Bots</button>
+        <button class="tab-btn" data-tab="query" role="tab" type="button">Raycast</button>
+        <button class="tab-btn" data-tab="physics" role="tab" type="button">Physics</button>
+        <button class="tab-btn" data-tab="city" role="tab" type="button">City</button>
+        <button class="tab-btn" data-tab="rope" role="tab" type="button">Rope</button>
+        <button class="tab-btn" data-tab="gizmos" role="tab" type="button">Gizmos</button>
+      </div>
+
+      <div id="panel-body" class="panel-body"></div>
+
+      <div class="panel-footer">
+        <button id="btn-reset-bots" class="footer-btn" type="button">Reset Match</button>
+        <button id="btn-reset-all" class="footer-btn accent" type="button">Defaults</button>
+      </div>
+    </aside>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

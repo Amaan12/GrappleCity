@@ -380,10 +380,8 @@ function toggleSettingsInGame(forceState = null) {
 }
 
 player.onLockChange = (locked) => {
-  // Only open Main Menu on Esc if the user didn't unlock via Tab to open Settings!
-  if (!locked && !inMainMenu && !settingsOpenInGame && config.sim.mode === 'chase') {
-    setMenuOpen(true);
-  }
+  // Never pop open the Main Menu on pointer-lock loss / tab switch — only open when user clicks MENU!
+  if (!locked) return;
 };
 
 player.onWeaponChange = () => updateLoadoutUI();
@@ -398,6 +396,14 @@ menuSniperRail.addEventListener('click', () => selectSniper('rail'));
 menuSniperKinetic.addEventListener('click', () => selectSniper('kinetic'));
 btnWepRifle.addEventListener('click', () => player.setWeapon('rifle'));
 btnWepSniper.addEventListener('click', () => player.setWeapon(config.player.selectedSniper || 'rail'));
+
+canvas.addEventListener('mousedown', () => {
+  // Clicking the canvas in-game smoothly re-locks pointer after switching back from another tab
+  if (!inMainMenu && !settingsOpenInGame && config.sim.mode === 'chase' && document.pointerLockElement !== canvas) {
+    sound.unlock();
+    player.requestPointerLock();
+  }
+});
 
 btnPlay.addEventListener('click', () => {
   sound.unlock();
@@ -1385,8 +1391,6 @@ window.addEventListener('keydown', (e) => {
   } else if (e.code === 'Escape' && !inMainMenu) {
     if (settingsOpenInGame) {
       toggleSettingsInGame(false);
-    } else if (config.sim.mode === 'spline') {
-      setMenuOpen(true);
     }
   }
 });

@@ -71,20 +71,6 @@ export class RemotePlayer {
     this.ballMesh.receiveShadow = true;
     this.root.add(this.ballMesh);
 
-    // Subtle crisp halo ring so real players stand out clearly from bots
-    const haloGeo = new THREE.TorusGeometry(this.radius + 0.18, 0.04, 8, 28);
-    haloGeo.rotateX(Math.PI / 2);
-    this.haloMesh = new THREE.Mesh(
-      haloGeo,
-      new THREE.MeshBasicMaterial({
-        color: this.palette.rope,
-        transparent: true,
-        opacity: 0.78,
-        depthWrite: false,
-      })
-    );
-    this.root.add(this.haloMesh);
-
     this.gunTip = new THREE.Object3D();
     this.root.add(this.gunTip);
 
@@ -379,7 +365,6 @@ export class RemotePlayer {
       this.ballMesh.rotation.x -= ((this.velocity.z * dt) / this.radius) * 0.45;
       this.ballMesh.rotation.z += ((this.velocity.x * dt) / this.radius) * 0.45;
     }
-    this.haloMesh.rotation.z += dt * 1.4;
 
     if (this.hitFlashTimer > 0) {
       this.hitFlashTimer -= dt;
@@ -413,8 +398,6 @@ export class RemotePlayer {
     this.scene.remove(this.swordPivot);
     this.scene.remove(this.root);
     this.material.dispose();
-    this.haloMesh.material.dispose();
-    this.haloMesh.geometry.dispose();
     this._tagTex.dispose();
     this._tagSprite.material.dispose();
   }

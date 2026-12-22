@@ -470,6 +470,7 @@ export class P2PNetwork {
     this.onStatus = callbacks.onStatus || (() => {});
     this.onPing = callbacks.onPing || (() => {});
     this.onRemotePose = callbacks.onRemotePose || (() => {});
+    this.onClientInput = callbacks.onClientInput || (() => {});
     this.onSnapshot = callbacks.onSnapshot || (() => {});
     this.onReliableMessage = callbacks.onReliableMessage || (() => {});
     this.onGuestHello = callbacks.onGuestHello || null;
@@ -668,6 +669,7 @@ export class P2PNetwork {
         welcome: joinedRoom.makeAction('welcome'),
         reject: joinedRoom.makeAction('reject'),
         pose: joinedRoom.makeAction('pose'),
+        inp: joinedRoom.makeAction('inp'),
         snap: joinedRoom.makeAction('snap'),
         ev: joinedRoom.makeAction('ev'),
         hb: joinedRoom.makeAction('hb'),
@@ -884,6 +886,14 @@ export class P2PNetwork {
           this._withHostSimDelay(() => this.onRemotePose(tagged, peerId));
         });
 
+        this.act.inp.onMessage((data, meta) => {
+          const peerId = meta?.peerId;
+          if (!peerId || !this.guests.has(peerId)) return;
+          this._trackRx(data);
+          this.guests.get(peerId).lastSeen = Date.now();
+          this._withHostSimDelay(() => this.onClientInput(data, peerId));
+        });
+
         this.act.ev.onMessage((data, meta) => {
           const peerId = meta?.peerId;
           if (!peerId || !this.guests.has(peerId)) return;
@@ -1057,6 +1067,12 @@ export class P2PNetwork {
     }
     const res = await this._connect({ targetRole: 'guest', code: clean, name, strategy, wsUrl, pubWsUrl });
     return res.ok;
+  }
+
+  sendInput(pkt) {
+    if (this.role !== 'guest' || !this.act?.inp || !this._hostPeerId) return;
+    this._trackTx(pkt);
+    this.act.inp.send(pkt, { target: this._hostPeerId }).catch(() => {});
   }
 
   sendPose(pose) {

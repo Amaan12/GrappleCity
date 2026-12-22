@@ -265,6 +265,38 @@ export class RemotePlayer {
     this._redrawTag();
   }
 
+  /**
+   * Direct sync from Host's authoritative ServerPlayer simulation (zero lag on Host!).
+   */
+  applyFromServerPlayer(sp, maxHp = 100) {
+    this.maxHp = maxHp;
+    this.position.copy(sp.position);
+    this.velocity.copy(sp.velocity);
+    this.yaw = sp.yaw;
+    this.pitch = sp.pitch;
+    this.hp = sp.hp;
+    this.alive = sp.alive && sp.inArena;
+    this.kills = sp.kills;
+    this.deaths = sp.deaths;
+    this.weapon = sp.weapon;
+    this.setName(sp.name);
+    this.hasReceivedPose = true;
+    this.lastPoseAt = performance.now();
+    this.visualOffset.set(0, 0, 0);
+
+    if (sp.grappleActive) {
+      if (!this.grappleGun.isGrappling()) {
+        this.grappleGun.startGrapple(this.position, sp.grapplePoint, this._tmpNormal, this._tmpDummyCfg);
+      } else {
+        this.grappleGun.grapplePoint.copy(sp.grapplePoint);
+      }
+      if (sp.grappleInitDist > 0) this.grappleGun.initialDistance = sp.grappleInitDist;
+    } else if (this.grappleGun.isGrappling()) {
+      this.grappleGun.stopGrapple();
+    }
+    this._redrawTag();
+  }
+
   predictDamage(dmg, holdMs = 340) {
     this.hitFlashTimer = 0.14;
     this.hp = Math.max(0, this.hp - dmg);

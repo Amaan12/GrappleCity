@@ -30,6 +30,7 @@ import {
   sanitizeRoomCode,
 } from './net/net.js';
 import { RemotePlayer } from './net/RemotePlayer.js';
+import { ServerPlayer } from './physics/playerPhysics.js';
 
 const config = createDefaultConfig();
 
@@ -111,6 +112,20 @@ const remotePlayers = new Map();
 let remotePlayersList = [];
 let nextColorIdx = 0;
 
+/** @type {Map<string, ServerPlayer>} Authoritative Host-side simulation for every Guest! */
+const serverPlayers = new Map();
+let serverPlayersList = [];
+function rebuildServerPlayersList() {
+  serverPlayersList = Array.from(serverPlayers.values());
+}
+
+/** Guest Client-Side Prediction input buffer */
+let inputSeq = 0;
+const pendingInputs = [];
+let queuedJumpToSend = false;
+let inputSendAccum = 0;
+let lastGrappleActiveSent = false;
+
 function rebuildRemoteList() {
   remotePlayersList = Array.from(remotePlayers.values());
 }
@@ -136,12 +151,17 @@ function removeRemote(id) {
     remotePlayers.delete(id);
     rebuildRemoteList();
   }
+  if (serverPlayers.delete(id)) {
+    rebuildServerPlayersList();
+  }
 }
 
 function clearAllRemotes() {
   for (const rp of remotePlayers.values()) rp.dispose();
   remotePlayers.clear();
   remotePlayersList = [];
+  serverPlayers.clear();
+  serverPlayersList = [];
   nextColorIdx = 0;
 }
 
@@ -569,32 +589,104 @@ const net = new P2PNetwork({
     const halfRttSec = Math.min(0.12, ((net.rttMs || 0) * 0.5) / 1000);
     if (rp) rp.applyPose(pkt, config.player.maxHp, halfRttSec, config.player);
   },
+  onClientInput: (pkt, peerId) => {
+    if (!isHost() || !peerId) return;
+    let sp = serverPlayers.get(peerId);
+    if (!sp) {
+      sp = new ServerPlayer(peerId, pkt.n || 'PLAYER', nextColorIdx);
+      sp.spawn(navGraph, serverPlayers.size + 1, config.player.maxHp);
+      serverPlayers.set(peerId, sp);
+      rebuildServerPlayersList();
+      getOrCreateRemote(peerId, sp.name);
+    }
+    sp.applyClientInput(pkt);
+  },
   onSnapshot: (snap) => {
     if (!isGuest() || !snap) return;
     if (snap.seq !== undefined) {
       if (snap.seq <= lastSnapSeq && lastSnapSeq - snap.seq < 1000) return;
       lastSnapSeq = snap.seq;
     }
+    const halfRttSec = Math.min(0.12, ((net.rttMs || 0) * 0.5) / 1000);
+
+    // 1. Authoritative players array (both our own CSP reconciliation & other players!)
+    if (Array.isArray(snap.players)) {
+      const seen = new Set();
+      for (let i = 0; i < snap.players.length; i++) {
+        const t = snap.players[i];
+        if (!t || !t[0]) continue;
+        const pid = t[0];
+        if (pid === net.selfId) {
+          // Reconcile OUR predicted player against Host authority + replay unacked inputs!
+          if (!inMainMenu && config.sim.mode === 'chase') {
+            player.applyAuthoritativeState(t, pendingInputs, cityGen.buildingColliders, FIXED_DT, config);
+          }
+          continue;
+        }
+        seen.add(pid);
+        const rp = getOrCreateRemote(pid, t[1] || 'PLAYER');
+        if (rp) {
+          rp.applyPose(
+            {
+              n: t[1],
+              px: t[2],
+              py: t[3],
+              pz: t[4],
+              vx: t[5],
+              vy: t[6],
+              vz: t[7],
+              y: t[8],
+              p: t[9],
+              hp: t[13],
+              a: t[14],
+              k: t[15],
+              d: t[16],
+              g: t[17],
+              gx: t[18],
+              gy: t[19],
+              gz: t[20],
+              gi: t[21],
+              w: t[22],
+            },
+            config.player.maxHp,
+            halfRttSec,
+            config.player
+          );
+        }
+      }
+      // Remove any stale remote players no longer in Host's authoritative list
+      for (const pid of Array.from(remotePlayers.keys())) {
+        if (!seen.has(pid)) removeRemote(pid);
+      }
+    }
+
+    // 2. Authoritative bots array
     if (Array.isArray(snap.bots)) {
       if (bots.length !== snap.bots.length) {
         config.sim.botCount = snap.bots.length;
         syncBotCountSliders();
         syncBotCount();
       }
-      const halfRttSec = Math.min(0.12, ((net.rttMs || 0) * 0.5) / 1000);
       for (let i = 0; i < snap.bots.length; i++) {
         if (bots[i]) bots[i].applyNetState(snap.bots[i], config.ai.maxHp, config.physics, halfRttSec);
       }
     }
   },
   onGuestHello: (peerId, data) => {
-    getOrCreateRemote(peerId, data.name || 'PLAYER');
-    pushKillFeed(`${data.name || 'PLAYER'} JOINED`);
+    const colorIdx = nextColorIdx++;
+    const sp = new ServerPlayer(peerId, data.name || 'PLAYER', colorIdx);
+    sp.spawn(navGraph, serverPlayers.size + 1, config.player.maxHp);
+    serverPlayers.set(peerId, sp);
+    rebuildServerPlayersList();
+    const rp = getOrCreateRemote(peerId, sp.name, colorIdx);
+    if (rp) rp.applyFromServerPlayer(sp, config.player.maxHp);
+    pushKillFeed(`${sp.name} JOINED`);
     renderPlayerPings();
     return {
       hostName: getCallsign(),
       cfg: collectSharedSettings(),
       roster: buildRoster(),
+      spawn: [sp.position.x, sp.position.y, sp.position.z],
     };
   },
   onGuestLeave: (peerId, entry) => {
@@ -606,6 +698,13 @@ const net = new P2PNetwork({
   onWelcome: (data) => {
     if (data.cfg) applySharedSettings(data.cfg, true);
     if (data.roster) applyRoster(data.roster);
+    if (Array.isArray(data.spawn)) {
+      player.position.set(data.spawn[0], data.spawn[1], data.spawn[2]);
+      player.prevPosition.copy(player.position);
+      player.renderPosition.copy(player.position);
+      player.velocity.set(0, 0, 0);
+      pendingInputs.length = 0;
+    }
     getOrCreateRemote('host', data.hostName || 'HOST', 0);
     syncGuestLocks();
     renderPlayerPings();
@@ -833,17 +932,46 @@ function handleNetEvent(msg, fromPeerId) {
   }
 
   if (msg.t === 'damagePlayer') {
-    // Host relays hits directed at another guest
+    const dirVec = new THREE.Vector3(...msg.dir);
+    const attackerId = msg.attackerId || fromPeerId || 'bot';
+    // Host is 100% AUTHORITATIVE for all damage, knockback, kills & deaths!
     if (isHost() && msg.targetId && msg.targetId !== 'host') {
-      net.sendReliable({ ...msg, attackerId: msg.attackerId || fromPeerId }, msg.targetId);
+      const targetSp = serverPlayers.get(msg.targetId);
+      if (!targetSp || !targetSp.alive) return;
+      const died = targetSp.takeDamage(msg.dmg, dirVec, msg.kb, config.player.respawnDelay);
+      if (died) {
+        let killerName = 'BOT';
+        if (attackerId === 'host') {
+          player.kills++;
+          killerName = getCallsign();
+          flashHitMarker(true);
+          player.addShake(0.28);
+          playKillSound();
+          pushKillFeed(`YOU ✕ ${targetSp.name}`, 'self');
+        } else if (serverPlayers.has(attackerId)) {
+          const atk = serverPlayers.get(attackerId);
+          atk.kills++;
+          killerName = atk.name;
+          pushKillFeed(`${killerName} ✕ ${targetSp.name}`);
+        }
+        const ev = {
+          t: 'playerKilled',
+          victimId: targetSp.id,
+          victimName: targetSp.name,
+          killerId: attackerId,
+          killerName,
+        };
+        net.sendReliable(ev);
+        net.sendReliable({ t: 'roster', list: buildRoster() });
+      }
       return;
     }
     if (!player.alive) return;
-    const died = player.takeDamage(msg.dmg, new THREE.Vector3(...msg.dir), msg.kb);
+    const died = player.takeDamage(msg.dmg, dirVec, msg.kb);
     flashDamage();
     sound.play('hurt', { gain: 0.68, pitchJitter: 0.075, maxDuration: 0.45 });
     if (died) {
-      const killerId = msg.attackerId || 'bot';
+      const killerId = attackerId;
       const killerName =
         killerId === 'bot'
           ? 'BOT'
@@ -1128,6 +1256,9 @@ async function leaveOnlineRoom() {
   poseSeq = 0;
   snapSeq = 0;
   lastSnapSeq = -1;
+  inputSeq = 0;
+  pendingInputs.length = 0;
+  queuedJumpToSend = false;
   pendingBotHits.clear();
   predictedRemoteKills.clear();
   roomActiveBox.classList.add('hidden');
@@ -1489,9 +1620,7 @@ function r2(n) {
   return Math.round((Number(n) || 0) * 100) / 100;
 }
 
-function animate(now) {
-  requestAnimationFrame(animate);
-
+function tickFrame(now) {
   const rawDt = Math.min((now - lastTime) / 1000, 0.05);
   lastTime = now;
 
@@ -1639,13 +1768,27 @@ function animate(now) {
     },
     onBotHitRemote: (rp, dmg, dir, kb) => {
       if (!hostMode) return;
+      const sp = serverPlayers.get(rp.id);
+      if (sp && sp.alive) {
+        const died = sp.takeDamage(dmg, dir, kb, config.player.respawnDelay);
+        if (died) {
+          pushKillFeed(`BOT ✕ ${sp.name}`);
+          net.sendReliable({
+            t: 'playerKilled',
+            victimId: sp.id,
+            victimName: sp.name,
+            killerId: 'bot',
+            killerName: 'BOT',
+          });
+        }
+      }
       net.sendReliable(
         {
           t: 'damagePlayer',
           targetId: rp.id,
           attackerId: 'bot',
           dmg,
-          dir: [r2(dir.x), r2(dir.y), r2(dir.z)],
+          dir: [r3(dir.x), r3(dir.y), r3(dir.z)],
           kb,
         },
         rp.id
@@ -1695,11 +1838,25 @@ function animate(now) {
     },
     onBotMeleeRemote: (rp, dmg, dir, kb, botIdx) => {
       if (!hostMode) return;
+      const sp = serverPlayers.get(rp.id);
+      if (sp && sp.alive) {
+        const died = sp.takeDamage(dmg, dir, kb, config.player.respawnDelay);
+        if (died) {
+          pushKillFeed(`BOT ✕ ${sp.name}`);
+          net.sendReliable({
+            t: 'playerKilled',
+            victimId: sp.id,
+            victimName: sp.name,
+            killerId: 'bot',
+            killerName: 'BOT',
+          });
+        }
+      }
       net.sendReliable({
         t: 'botSword',
         botIdx,
-        pos: [r2(bots[botIdx].position.x), r2(bots[botIdx].position.y), r2(bots[botIdx].position.z)],
-        dir: [r2(dir.x), r2(dir.y), r2(dir.z)],
+        pos: [r3(bots[botIdx].position.x), r3(bots[botIdx].position.y), r3(bots[botIdx].position.z)],
+        dir: [r3(dir.x), r3(dir.y), r3(dir.z)],
       });
       net.sendReliable(
         {
@@ -1707,7 +1864,7 @@ function animate(now) {
           targetId: rp.id,
           attackerId: 'bot',
           dmg,
-          dir: [r2(dir.x), r2(dir.y), r2(dir.z)],
+          dir: [r3(dir.x), r3(dir.y), r3(dir.z)],
           kb,
         },
         rp.id
@@ -1717,11 +1874,11 @@ function animate(now) {
 
   let aiTargets = null;
   if (isChase) {
-    if (hostMode && remotePlayersList.length > 0) {
+    if (hostMode && serverPlayersList.length > 0) {
       aiTargets = [];
       if (isPlayingChase) aiTargets.push(player);
-      for (let i = 0; i < remotePlayersList.length; i++) {
-        if (remotePlayersList[i].hasReceivedPose) aiTargets.push(remotePlayersList[i]);
+      for (let i = 0; i < serverPlayersList.length; i++) {
+        if (serverPlayersList[i].inArena) aiTargets.push(serverPlayersList[i]);
       }
       if (aiTargets.length === 0) aiTargets = null;
     } else if (isPlayingChase) {
@@ -1735,15 +1892,38 @@ function animate(now) {
     }
   }
 
-  // 3. Fixed-timestep 120 Hz physics substeps (Host runs full AI; Guest runs CSP physics on bots!)
+  // 3. Fixed-timestep 120 Hz physics substeps
+  //    - Host is AUTHORITATIVE for itself, ALL Guest ServerPlayers, AND ALL bots!
+  //    - Guest runs Client-Side Prediction (CSP) with input buffer & replays on snapshot reconciliation!
   physicsAccum += dt;
   let steps = 0;
   while (physicsAccum >= FIXED_DT && steps < 8) {
     if (isPlayingChase) {
       player.savePrevState();
-      player.stepPhysics(FIXED_DT, cityGen.buildingColliders);
+      if (guestMode) {
+        const moveInp = player.sampleMoveInput();
+        moveInp.jump = player.consumeQueuedJump();
+        if (moveInp.jump) queuedJumpToSend = true;
+        const seq = ++inputSeq;
+        player.stepPhysics(FIXED_DT, cityGen.buildingColliders, moveInp);
+        pendingInputs.push({
+          seq,
+          input: moveInp,
+          grappleActive: player.grappleActive,
+          grapplePoint: player.grapplePoint.clone(),
+          grappleInitDist: player.grappleInitDist,
+        });
+        if (pendingInputs.length > 180) pendingInputs.shift();
+      } else {
+        player.stepPhysics(FIXED_DT, cityGen.buildingColliders);
+      }
     }
     if (!guestMode) {
+      if (hostMode) {
+        for (let i = 0; i < serverPlayersList.length; i++) {
+          serverPlayersList[i].stepAuthoritative(FIXED_DT, cityGen.buildingColliders, navGraph, config.player, config.physics);
+        }
+      }
       for (let i = 0; i < bots.length; i++) {
         bots[i].savePrevState();
         bots[i].stepPhysics(FIXED_DT, splineSampler, navGraph, cityGen.buildingColliders, aiTargets, config);
@@ -1760,53 +1940,94 @@ function animate(now) {
   if (steps === 8) physicsAccum = 0;
   const interpAlpha = Math.max(0, Math.min(1, physicsAccum / FIXED_DT));
 
+  // On Host, keep remote player visual meshes locked straight to authoritative ServerPlayers
+  if (hostMode) {
+    for (let i = 0; i < serverPlayersList.length; i++) {
+      const sp = serverPlayersList[i];
+      const rp = remotePlayers.get(sp.id);
+      if (rp) rp.applyFromServerPlayer(sp, config.player.maxHp);
+    }
+  }
+
   // 4. Projectiles
   projectiles.update(dt, cityGen.buildingColliders, isPlayingChase ? player : null, bots, hitCallbacks, remotePlayersList);
 
-  // 5. Visuals & camera (smooth 120Hz interpolation on both Host & Guest!)
-  for (let i = 0; i < bots.length; i++) {
-    bots[i].updateVisuals(dt, config.rope, interpAlpha);
-  }
-  for (let i = 0; i < remotePlayersList.length; i++) {
-    remotePlayersList[i].update(rawDt, config.rope, cityGen.buildingColliders, config.player, config.physics);
-  }
-  if (isPlayingChase) {
-    player.updateVisuals(rawDt, cityGen.buildingColliders, interpAlpha);
-  } else {
-    updateSplineCamera(rawDt);
+  // 5. Visuals & camera (skip heavy render work when Host tab is hidden in background)
+  const shouldRender = !document.hidden;
+  if (shouldRender) {
+    for (let i = 0; i < bots.length; i++) {
+      bots[i].updateVisuals(dt, config.rope, interpAlpha);
+    }
+    for (let i = 0; i < remotePlayersList.length; i++) {
+      if (hostMode) {
+        // Host already sits directly on authoritative ServerPlayer coords — just animate rope/slash/flash!
+        const rp = remotePlayersList[i];
+        rp.root.visible = rp.alive && rp.hasReceivedPose;
+        rp.root.position.copy(rp.position);
+        rp.ropeVisual.update(rawDt, config.rope);
+        if (rp.hitFlashTimer > 0) {
+          rp.hitFlashTimer -= rawDt;
+          rp.material.emissive.setHex(0xffffff);
+          rp.material.emissiveIntensity = 0.7 * Math.max(0, rp.hitFlashTimer / 0.12);
+        } else {
+          rp.material.emissiveIntensity = 0;
+        }
+        if (rp.swordSwingAge >= 0) {
+          const dur = 0.22;
+          rp.swordSwingAge += rawDt;
+          const t = rp.swordSwingAge / dur;
+          if (t >= 1) {
+            rp.swordSwingAge = -1;
+            rp.swordPivot.visible = false;
+          } else {
+            rp.swordPivot.position.copy(rp.position);
+            rp.swordBlade.rotation.y = (t - 0.5) * 2.4 * rp.swordSwingDir;
+            rp.swordArc.scale.setScalar(0.75 + t * 0.55);
+            rp.swordArc.material.opacity = (1 - t) * 0.72;
+            rp.swordBlade.material.opacity = 1 - t;
+          }
+        }
+      } else {
+        remotePlayersList[i].update(rawDt, config.rope, cityGen.buildingColliders, config.player, config.physics);
+      }
+    }
+    if (isPlayingChase) {
+      player.updateVisuals(rawDt, cityGen.buildingColliders, interpAlpha);
+    } else {
+      updateSplineCamera(rawDt);
+    }
   }
 
-  // 6. Network pose & Host bot snapshot send (40 Hz pose / 30 Hz bot snap with seq guards)
+  // 6. Network: Guest sends INPUTS (40 Hz + immediate on jump/grapple edge); Host broadcasts authoritative SNAPSHOT (30 Hz)
   if (isMP()) {
-    poseSendAccum += rawDt;
-    if (poseSendAccum >= 0.025) {
-      poseSendAccum = 0;
-      const g = player.grappleGun.isGrappling();
-      const gp = g ? player.grappleGun.getGrapplePoint() : null;
-      net.sendPose({
-        seq: ++poseSeq,
-        n: getCallsign(),
-        px: r3(player.position.x),
-        py: r3(player.position.y),
-        pz: r3(player.position.z),
-        vx: r3(player.velocity.x),
-        vy: r3(player.velocity.y),
-        vz: r3(player.velocity.z),
-        y: r3(player.yaw),
-        p: r3(player.pitch),
-        hp: Math.ceil(player.hp),
-        a: player.alive && isPlayingChase ? 1 : 0,
-        k: player.kills,
-        d: player.deaths,
-        w: config.player.weapon,
-        g: g ? 1 : 0,
-        gx: g ? r3(gp.x) : 0,
-        gy: g ? r3(gp.y) : 0,
-        gz: g ? r3(gp.z) : 0,
-        gi: g ? r3(player.grappleGun.initialDistance) : 0,
-      });
-    }
-    if (hostMode && net.guests.size > 0) {
+    if (guestMode) {
+      inputSendAccum += rawDt;
+      const gNow = player.grappleGun.isGrappling();
+      const grappleEdge = gNow !== lastGrappleActiveSent;
+      if (inputSendAccum >= 0.025 || queuedJumpToSend || grappleEdge) {
+        inputSendAccum = 0;
+        lastGrappleActiveSent = gNow;
+        const inp = player.sampleMoveInput();
+        const gp = gNow ? player.grappleGun.getGrapplePoint() : null;
+        net.sendInput({
+          seq: inputSeq,
+          n: getCallsign(),
+          f: inp.fwd,
+          r: inp.right,
+          y: r3(player.yaw),
+          p: r3(player.pitch),
+          j: queuedJumpToSend ? 1 : 0,
+          w: config.player.weapon,
+          in: isPlayingChase ? 1 : 0,
+          g: gNow ? 1 : 0,
+          gx: gNow ? r3(gp.x) : 0,
+          gy: gNow ? r3(gp.y) : 0,
+          gz: gNow ? r3(gp.z) : 0,
+          gi: gNow ? r3(player.grappleGun.initialDistance) : 0,
+        });
+        queuedJumpToSend = false;
+      }
+    } else if (hostMode && net.guests.size > 0) {
       snapSendAccum += rawDt;
       if (snapSendAccum >= 0.033) {
         snapSendAccum = 0;
@@ -1814,13 +2035,48 @@ function animate(now) {
         for (let i = 0; i < bots.length; i++) {
           botStates[i] = bots[i].getNetState();
         }
-        net.sendSnapshot({ seq: ++snapSeq, bots: botStates });
+        const hg = player.grappleGun.isGrappling();
+        const hgp = hg ? player.grappleGun.getGrapplePoint() : null;
+        const playerStates = [
+          [
+            'host',
+            getCallsign(),
+            r3(player.position.x),
+            r3(player.position.y),
+            r3(player.position.z),
+            r3(player.velocity.x),
+            r3(player.velocity.y),
+            r3(player.velocity.z),
+            r3(player.yaw),
+            r3(player.pitch),
+            player.grounded ? 1 : 0,
+            r3(player.coyoteTimer),
+            player.airJumpsLeft,
+            Math.ceil(player.hp),
+            player.alive && isPlayingChase ? 1 : 0,
+            player.kills,
+            player.deaths,
+            hg ? 1 : 0,
+            hg ? r3(hgp.x) : 0,
+            hg ? r3(hgp.y) : 0,
+            hg ? r3(hgp.z) : 0,
+            hg ? r3(player.grappleGun.initialDistance) : 0,
+            config.player.weapon,
+            0,
+          ],
+        ];
+        for (let i = 0; i < serverPlayersList.length; i++) {
+          playerStates.push(serverPlayersList[i].toNetTuple());
+        }
+        net.sendSnapshot({ seq: ++snapSeq, players: playerStates, bots: botStates });
       }
     }
   }
 
-  atmosphere.update(rawDt);
-  gizmos.update(bots, config.gizmos, config.sim.selectedBotIndex, isChase);
+  if (shouldRender) {
+    atmosphere.update(rawDt);
+    gizmos.update(bots, config.gizmos, config.sim.selectedBotIndex, isChase);
+  }
 
   // Telemetry HUD
   let aliveCount = 0;
@@ -1854,10 +2110,25 @@ function animate(now) {
     }
   }
 
-  composer.render();
+  if (shouldRender) {
+    composer.render();
 
-  const contrastState = contrastSampler.update(rawDt);
-  if (contrastState) applyAdaptiveContrast(contrastState);
+    const contrastState = contrastSampler.update(rawDt);
+    if (contrastState) applyAdaptiveContrast(contrastState);
+  }
 }
 
-requestAnimationFrame(animate);
+function rAfLoop(now) {
+  requestAnimationFrame(rAfLoop);
+  if (document.hidden && isHost() && net.guests.size > 0) return;
+  tickFrame(now);
+}
+
+// Keep Host authoritative simulation ticking at 30 Hz even when Host tab is in the background!
+setInterval(() => {
+  if (document.hidden && isHost() && net.guests.size > 0) {
+    tickFrame(performance.now());
+  }
+}, 33);
+
+requestAnimationFrame(rAfLoop);

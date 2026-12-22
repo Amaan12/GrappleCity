@@ -4,6 +4,7 @@ import { GrapplingRopeAI } from '../grappling/GrapplingRopeAI.js';
 import { raycastWorld } from '../nav/GridNavGraph.js';
 import { PLAYER_PALETTE } from '../config.js';
 import { createBallTexture } from '../city/textures.js';
+import { stepPlayerPhysics, pickPlayerSpawn } from '../physics/playerPhysics.js';
 
 /**
  * Playable third-person grappling ball shooter.
@@ -30,6 +31,12 @@ export class PlayerController {
     this.grounded = false;
     this.coyoteTimer = 0;
     this.airJumpsLeft = 1;
+    this.visualOffset = new THREE.Vector3();
+    this._jumpQueued = false;
+    this._lastJumpFired = false;
+    this.grappleActive = false;
+    this.grapplePoint = new THREE.Vector3();
+    this.grappleInitDist = 0;
 
     this.hp = config.player.maxHp;
     this.alive = true;
@@ -133,7 +140,7 @@ export class PlayerController {
       this.keys.add(e.code);
       if (this.active && e.code === 'Space' && !this.config.sim.paused) {
         e.preventDefault();
-        this._tryJump();
+        this._jumpQueued = true;
       }
       if (this.active && e.code === 'KeyE') {
         this.grappleHeld = true;
@@ -298,19 +305,20 @@ export class PlayerController {
   }
 
   spawn(navGraph, spawnIdx = 0) {
-    let sx = 0;
-    let sz = 0;
-    if (navGraph?.nodes?.length) {
-      // Pick the central inner street intersection so the player spawns in a wide corridor
-      const sorted = navGraph.nodes.slice().sort((a, b) => (a.x * a.x + a.z * a.z) - (b.x * b.x + b.z * b.z));
-      const pick = sorted[Math.min(sorted.length - 1, Math.max(0, spawnIdx % Math.min(9, sorted.length)))];
-      sx = pick.x;
-      sz = pick.z;
-    }
-    this.position.set(sx, 14, sz);
+    const sp = pickPlayerSpawn(navGraph, spawnIdx);
+    const sx = sp.x;
+    const sz = sp.z;
+    this.position.set(sx, sp.y, sz);
     this.prevPosition.copy(this.position);
     this.renderPosition.copy(this.position);
+    this.visualOffset.set(0, 0, 0);
     this.velocity.set(0, 0, 0);
+    this.grounded = false;
+    this.coyoteTimer = 0;
+    this.airJumpsLeft = 1;
+    this._jumpQueued = false;
+    this.grappleActive = false;
+    this.grappleInitDist = 0;
     // Face directly down the open street corridor (along -Z)
     this.yaw = 0;
     this.pitch = 0.08;
@@ -708,154 +716,149 @@ export class PlayerController {
     }
   }
 
-  stepPhysics(dt, colliders) {
+  sampleMoveInput() {
+    let fwd = 0;
+    let right = 0;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) fwd += 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) fwd -= 1;
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) right += 1;
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) right -= 1;
+    return {
+      fwd,
+      right,
+      yaw: this.yaw,
+      pitch: this.pitch,
+      jump: false,
+    };
+  }
+
+  consumeQueuedJump() {
+    const j = this._jumpQueued;
+    this._jumpQueued = false;
+    return j;
+  }
+
+  _syncGrappleFieldsFromGun() {
+    const g = this.grappleGun.isGrappling();
+    this.grappleActive = g;
+    if (g) {
+      this.grapplePoint.copy(this.grappleGun.getGrapplePoint());
+      this.grappleInitDist = this.grappleGun.initialDistance;
+    } else {
+      this.grappleInitDist = 0;
+    }
+  }
+
+  stepPhysics(dt, colliders, inputOverride = null) {
     if (!this.active || !this.alive) return;
 
-    // 1. Gravity
-    this.velocity.y -= this.config.physics.gravity * dt;
+    this._syncGrappleFieldsFromGun();
+    const input = inputOverride || {
+      ...this.sampleMoveInput(),
+      jump: this.consumeQueuedJump(),
+    };
+    stepPlayerPhysics(this, input, dt, colliders, this.config.player, this.config.physics);
+  }
 
-    // 2. Camera-relative WASD input
-    this._forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
-    this._right.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
-    this._move.set(0, 0, 0);
+  /**
+   * Reconciles local predicted player state against Host's authoritative snapshot
+   * and replays any unacked buffered inputs so there is zero drift AND zero snapping!
+   */
+  applyAuthoritativeState(tuple, pendingInputs, colliders, fixedDt, config) {
+    // Tuple: [id, name, px, py, pz, vx, vy, vz, yaw, pitch, grounded, coyote, airJumps, hp, alive, kills, deaths, g, gx, gy, gz, gi, w, ackSeq]
+    const serverAlive = Boolean(tuple[14]);
+    const serverHp = tuple[13];
+    const serverKills = tuple[15];
+    const serverDeaths = tuple[16];
+    const ackSeq = tuple[23] || 0;
 
-    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) this._move.add(this._forward);
-    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) this._move.sub(this._forward);
-    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) this._move.add(this._right);
-    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) this._move.sub(this._right);
+    this.kills = serverKills;
+    this.deaths = serverDeaths;
+    this.hp = serverHp;
 
-    const isGrappling = this.grappleGun.isGrappling();
+    const wasAlive = this.alive;
+    this.alive = serverAlive;
+    this.root.visible = this.active && this.alive;
 
-    if (isGrappling) {
-      // While grappling: WASD has minimal steering; holding W pumps swing momentum forward!
-      if (this._move.lengthSq() > 0) {
-        this._move.normalize();
-        this.velocity.addScaledVector(this._move, this.config.player.airControl * 0.18 * dt);
+    if (!serverAlive) {
+      this.grappleGun.stopGrapple();
+      this.grappleActive = false;
+      this.grappleInitDist = 0;
+      pendingInputs.length = 0;
+      return;
+    }
+
+    // Drop acknowledged inputs
+    while (pendingInputs.length > 0 && pendingInputs[0].seq <= ackSeq) {
+      pendingInputs.shift();
+    }
+
+    const oldRenderX = this.renderPosition.x + this.visualOffset.x;
+    const oldRenderY = this.renderPosition.y + this.visualOffset.y;
+    const oldRenderZ = this.renderPosition.z + this.visualOffset.z;
+
+    // Rewind to Host authoritative state
+    const sx = tuple[2];
+    const sy = tuple[3];
+    const sz = tuple[4];
+    const svx = tuple[5];
+    const svy = tuple[6];
+    const svz = tuple[7];
+
+    const rewindState = {
+      position: new THREE.Vector3(sx, sy, sz),
+      velocity: new THREE.Vector3(svx, svy, svz),
+      grounded: Boolean(tuple[10]),
+      coyoteTimer: tuple[11],
+      airJumpsLeft: tuple[12],
+      radius: this.radius,
+      grappleActive: Boolean(tuple[17]),
+      grapplePoint: new THREE.Vector3(tuple[18], tuple[19], tuple[20]),
+      grappleInitDist: tuple[21],
+    };
+
+    // Replay all unacked local input ticks on top of the authoritative state!
+    for (let i = 0; i < pendingInputs.length; i++) {
+      const entry = pendingInputs[i];
+      rewindState.grappleActive = entry.grappleActive;
+      if (entry.grappleActive) {
+        rewindState.grapplePoint.copy(entry.grapplePoint);
+        rewindState.grappleInitDist = entry.grappleInitDist;
       }
-      if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) {
-        // Push along current horizontal velocity direction (or forward aim if nearly still)
-        const horizSpd = Math.hypot(this.velocity.x, this.velocity.z);
-        const boost = this.config.player.grappleSwingBoost ?? 38;
-        if (horizSpd > 2) {
-          this.velocity.x += (this.velocity.x / horizSpd) * boost * dt;
-          this.velocity.z += (this.velocity.z / horizSpd) * boost * dt;
-        } else {
-          this.velocity.addScaledVector(this._forward, boost * dt);
-        }
+      stepPlayerPhysics(rewindState, entry.input, fixedDt, colliders, config.player, config.physics);
+    }
+
+    const dx = rewindState.position.x - this.position.x;
+    const dy = rewindState.position.y - this.position.y;
+    const dz = rewindState.position.z - this.position.z;
+    const errSq = dx * dx + dy * dy + dz * dz;
+
+    if (!wasAlive || errSq > 16 * 16) {
+      // Respawn / hard warp -> snap cleanly
+      this.position.copy(rewindState.position);
+      this.prevPosition.copy(rewindState.position);
+      this.renderPosition.copy(rewindState.position);
+      this.velocity.copy(rewindState.velocity);
+      this.grounded = rewindState.grounded;
+      this.coyoteTimer = rewindState.coyoteTimer;
+      this.airJumpsLeft = rewindState.airJumpsLeft;
+      this.visualOffset.set(0, 0, 0);
+    } else if (errSq > 0.06 * 0.06) {
+      // Smoothly adopt reconciled physics state while keeping visual sphere rock-steady!
+      this.position.copy(rewindState.position);
+      this.prevPosition.copy(rewindState.position);
+      this.velocity.copy(rewindState.velocity);
+      this.grounded = rewindState.grounded;
+      this.coyoteTimer = rewindState.coyoteTimer;
+      this.airJumpsLeft = rewindState.airJumpsLeft;
+      this.visualOffset.set(
+        oldRenderX - this.position.x,
+        oldRenderY - this.position.y,
+        oldRenderZ - this.position.z
+      );
+      if (this.visualOffset.lengthSq() > 10 * 10) {
+        this.visualOffset.setLength(10);
       }
-    } else if (this._move.lengthSq() > 0) {
-      // Normal ground/freefall movement restored to default acceleration
-      this._move.normalize();
-      const mult = this.config.player.accelMult ?? 1.0;
-      const accel = this.grounded
-        ? this.config.player.moveSpeed * 2.4 * mult
-        : this.config.player.airControl * mult;
-      this.velocity.addScaledVector(this._move, accel * dt);
-    }
-
-    // 3. SpringJoint grappling force drives the main swing acceleration
-    if (isGrappling) {
-      this.grappleGun.computeSpringForce(this.position, this.velocity, this.config.player, this._springForce);
-      const maxAccel = 480;
-      if (this._springForce.lengthSq() > maxAccel * maxAccel) {
-        this._springForce.setLength(maxAccel);
-      }
-      this.velocity.addScaledVector(this._springForce, dt);
-    }
-
-    // 4. Spider-Man speed caps: higher while swinging, smoothly eases back to default speed on release!
-    if (this.grounded) {
-      this.velocity.multiplyScalar(Math.max(0, 1 - 1.85 * dt));
-    } else if (isGrappling) {
-      const swingDamp = Math.max(0, 1 - 0.08 * dt);
-      this.velocity.multiplyScalar(swingDamp);
-    } else {
-      // Gently bleed excess swing speed back down toward default speed (32 m/s) after releasing
-      const horizSpd = Math.hypot(this.velocity.x, this.velocity.z);
-      const normalSpd = 32;
-      if (horizSpd > normalSpd) {
-        const bleed = Math.max(normalSpd, horizSpd - 16 * dt);
-        const scale = bleed / horizSpd;
-        this.velocity.x *= scale;
-        this.velocity.z *= scale;
-      }
-    }
-
-    // Higher max speed while swinging (56 m/s); normal cap otherwise handled by smooth bleed above
-    const maxSpd = isGrappling ? 56 : 56;
-    if (this.velocity.lengthSq() > maxSpd * maxSpd) {
-      this.velocity.setLength(maxSpd);
-    }
-
-    // 5. Integrate
-    this.position.addScaledVector(this.velocity, dt);
-
-    // 6. Ground plane collision
-    if (this.position.y <= this.radius) {
-      this.position.y = this.radius;
-      if (this.velocity.y < 0) this.velocity.y = 0;
-      this.grounded = true;
-      this.coyoteTimer = 0.14;
-      this.airJumpsLeft = 1;
-    } else {
-      this.grounded = false;
-      this.coyoteTimer = Math.max(0, this.coyoteTimer - dt);
-    }
-
-    // 7. Building Sphere vs AABB collisions (including standing on rooftops!)
-    const r = this.radius;
-    const p = this.position;
-    for (let i = 0; i < colliders.length; i++) {
-      const b = colliders[i];
-      const cx = Math.max(b.min.x, Math.min(p.x, b.max.x));
-      const cy = Math.max(b.min.y, Math.min(p.y, b.max.y));
-      const cz = Math.max(b.min.z, Math.min(p.z, b.max.z));
-
-      const dx = p.x - cx;
-      const dy = p.y - cy;
-      const dz = p.z - cz;
-      const distSq = dx * dx + dy * dy + dz * dz;
-
-      if (distSq < r * r) {
-        if (distSq > 1e-6) {
-          const dist = Math.sqrt(distSq);
-          const nx = dx / dist;
-          const ny = dy / dist;
-          const nz = dz / dist;
-          const pen = r - dist;
-          p.x += nx * pen;
-          p.y += ny * pen;
-          p.z += nz * pen;
-
-          if (ny > 0.65) {
-            this.grounded = true;
-            this.coyoteTimer = 0.14;
-            this.airJumpsLeft = 1;
-          }
-
-          const vn = this.velocity.x * nx + this.velocity.y * ny + this.velocity.z * nz;
-          if (vn < 0) {
-            const rest = ny > 0.65 ? 0 : 0.25;
-            this.velocity.x -= (1 + rest) * vn * nx;
-            this.velocity.y -= (1 + rest) * vn * ny;
-            this.velocity.z -= (1 + rest) * vn * nz;
-          }
-        } else {
-          p.y = b.max.y + r;
-          this.grounded = true;
-        }
-      }
-    }
-
-    // Arena boundary safety
-    const maxPos = 240;
-    if (Math.abs(p.x) > maxPos) {
-      p.x = Math.sign(p.x) * maxPos;
-      this.velocity.x *= -0.5;
-    }
-    if (Math.abs(p.z) > maxPos) {
-      p.z = Math.sign(p.z) * maxPos;
-      this.velocity.z *= -0.5;
     }
   }
 
@@ -866,8 +869,15 @@ export class PlayerController {
   updateVisuals(dt, colliders, alpha = 1) {
     if (!this.active) return;
 
+    // Exponentially decay reconciliation offset so corrections are completely invisible
+    if (this.visualOffset.lengthSq() > 1e-6) {
+      this.visualOffset.multiplyScalar(Math.exp(-16 * dt));
+    } else {
+      this.visualOffset.set(0, 0, 0);
+    }
+
     // Smooth fixed-timestep render interpolation eliminates physics-vs-frame stutter completely
-    this.renderPosition.lerpVectors(this.prevPosition, this.position, alpha);
+    this.renderPosition.lerpVectors(this.prevPosition, this.position, alpha).add(this.visualOffset);
     this.root.position.copy(this.renderPosition);
 
     // Subtle rolling spin matching ball velocity so the minimalist ceramic texture shines!

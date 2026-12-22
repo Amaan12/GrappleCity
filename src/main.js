@@ -966,6 +966,12 @@ function handleNetEvent(msg, fromPeerId) {
       }
       return;
     }
+    if (msg.alreadyApplied && isGuest()) {
+      // Host already applied authoritative damage & knockback to ServerPlayer — just play local hit feel!
+      flashDamage();
+      sound.play('hurt', { gain: 0.68, pitchJitter: 0.075, maxDuration: 0.45 });
+      return;
+    }
     if (!player.alive) return;
     const died = player.takeDamage(msg.dmg, dirVec, msg.kb);
     flashDamage();
@@ -1738,7 +1744,45 @@ function tickFrame(now) {
     },
     onPlayerHitRemote: (rp, dmg, dir, kb) => {
       if (!isMP()) return;
-      // Full Client-Side Prediction for PvP hits: instant HP bar drop, flash & kill feel!
+      if (hostMode) {
+        // Host is 100% AUTHORITATIVE: apply damage, knockback & death directly to ServerPlayer!
+        const sp = serverPlayers.get(rp.id);
+        if (!sp || !sp.alive) return;
+        const died = sp.takeDamage(dmg, dir, kb, config.player.respawnDelay);
+        rp.applyFromServerPlayer(sp, config.player.maxHp);
+        rp.triggerHitFlash();
+        flashHitMarker(died);
+        if (died) {
+          player.kills++;
+          player.addShake(0.28);
+          playKillSound();
+          pushKillFeed(`YOU ✕ ${sp.name}`, 'self');
+          net.sendReliable({
+            t: 'playerKilled',
+            victimId: sp.id,
+            victimName: sp.name,
+            killerId: 'host',
+            killerName: getCallsign(),
+          });
+          net.sendReliable({ t: 'roster', list: buildRoster() });
+        } else {
+          sound.play('hit', { gain: 0.55, pitchJitter: 0.07, maxDuration: 0.22 });
+        }
+        net.sendReliable(
+          {
+            t: 'damagePlayer',
+            targetId: rp.id,
+            attackerId: 'host',
+            dmg,
+            dir: [r3(dir.x), r3(dir.y), r3(dir.z)],
+            kb,
+            alreadyApplied: true,
+          },
+          rp.id
+        );
+        return;
+      }
+      // Guest: Client-Side Prediction for instant hit feel + send to Host for authoritative apply!
       const predictedKill = rp.predictDamage(dmg);
       flashHitMarker(predictedKill);
       if (predictedKill) {
@@ -1750,17 +1794,14 @@ function tickFrame(now) {
       } else {
         sound.play('hit', { gain: 0.55, pitchJitter: 0.07, maxDuration: 0.22 });
       }
-      net.sendReliable(
-        {
-          t: 'damagePlayer',
-          targetId: rp.id,
-          attackerId: net.selfId,
-          dmg,
-          dir: [r3(dir.x), r3(dir.y), r3(dir.z)],
-          kb,
-        },
-        hostMode ? rp.id : null
-      );
+      net.sendReliable({
+        t: 'damagePlayer',
+        targetId: rp.id,
+        attackerId: net.selfId,
+        dmg,
+        dir: [r3(dir.x), r3(dir.y), r3(dir.z)],
+        kb,
+      });
     },
     onBotHitPlayer: () => {
       flashDamage();
@@ -1790,6 +1831,7 @@ function tickFrame(now) {
           dmg,
           dir: [r3(dir.x), r3(dir.y), r3(dir.z)],
           kb,
+          alreadyApplied: true,
         },
         rp.id
       );
@@ -1797,10 +1839,13 @@ function tickFrame(now) {
   };
 
   if (activeInputs) {
+    player.serverControlled = guestMode;
     player.updateActions(dt, cityGen.buildingColliders, bots, projectiles, navGraph, hitCallbacks, remotePlayersList);
-  } else if (isPlayingChase && !player.alive) {
+  } else if (isPlayingChase && !player.alive && !guestMode) {
     player.respawnTimer -= dt;
     if (player.respawnTimer <= 0) player.spawn(navGraph, Math.floor(Math.random() * 6));
+  } else if (isPlayingChase && !player.alive && guestMode) {
+    player.respawnTimer = Math.max(0, player.respawnTimer - dt);
   }
 
   // 2. Bots (Solo & Host simulate AI + physics; Guest renders Host snapshots!)
@@ -1866,6 +1911,7 @@ function tickFrame(now) {
           dmg,
           dir: [r3(dir.x), r3(dir.y), r3(dir.z)],
           kb,
+          alreadyApplied: true,
         },
         rp.id
       );

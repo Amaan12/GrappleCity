@@ -449,8 +449,8 @@ export class PlayerController {
     if (!this.active) return;
 
     if (!this.alive) {
-      this.respawnTimer -= dt;
-      if (this.respawnTimer <= 0) {
+      this.respawnTimer = Math.max(0, this.respawnTimer - dt);
+      if (this.respawnTimer <= 0 && !this.serverControlled) {
         this.spawn(navGraph, Math.floor(Math.random() * 6));
       }
       return;
@@ -781,6 +781,9 @@ export class PlayerController {
     this.root.visible = this.active && this.alive;
 
     if (!serverAlive) {
+      if (wasAlive) {
+        this.respawnTimer = this.config.player.respawnDelay;
+      }
       this.grappleGun.stopGrapple();
       this.grappleActive = false;
       this.grappleInitDist = 0;

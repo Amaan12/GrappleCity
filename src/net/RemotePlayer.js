@@ -43,6 +43,10 @@ export class RemotePlayer {
     this.lastPoseAt = performance.now();
     this.hitFlashTimer = 0;
     this.hasReceivedPose = false;
+    this.lastSeq = -1;
+    this.visualOffset = new THREE.Vector3();
+    this.predictedHitUntil = 0;
+    this._springForce = new THREE.Vector3();
 
     this.swordSwingAge = -1;
     this.swordSwingDir = 1;
@@ -193,24 +197,66 @@ export class RemotePlayer {
     this._tagTex.needsUpdate = true;
   }
 
-  applyPose(pkt, maxHp = 100) {
+  applyPose(pkt, maxHp = 100, halfRttSec = 0, playerPhysicsCfg = null) {
     if (!pkt) return;
+    if (pkt.seq !== undefined) {
+      if (pkt.seq <= this.lastSeq && this.lastSeq - pkt.seq < 1000) return;
+      this.lastSeq = pkt.seq;
+    }
     this.maxHp = maxHp;
+
+    const now = performance.now();
+    const ext = Math.max(0, Math.min(0.12, halfRttSec));
+    const vx = pkt.vx ?? this.targetVelocity.x;
+    const vy = pkt.vy ?? this.targetVelocity.y;
+    const vz = pkt.vz ?? this.targetVelocity.z;
+    this.targetVelocity.set(vx, vy, vz);
+
     if (pkt.px !== undefined) {
-      this.targetPosition.set(pkt.px, pkt.py, pkt.pz);
-      if (!this.hasReceivedPose || this.position.distanceToSquared(this.targetPosition) > 45 * 45) {
+      const tx = pkt.px + vx * ext;
+      const ty = pkt.py + vy * ext;
+      const tz = pkt.pz + vz * ext;
+      this.targetPosition.set(tx, ty, tz);
+
+      if (!this.hasReceivedPose || this.position.distanceToSquared(this.targetPosition) > 36 * 36) {
         this.position.copy(this.targetPosition);
+        this.velocity.copy(this.targetVelocity);
+        this.visualOffset.set(0, 0, 0);
         this.root.position.copy(this.position);
+      } else {
+        // Save visual world position so reconciliation NEVER visibly ticks!
+        const oldX = this.position.x + this.visualOffset.x;
+        const oldY = this.position.y + this.visualOffset.y;
+        const oldZ = this.position.z + this.visualOffset.z;
+
+        const err = this.position.distanceTo(this.targetPosition);
+        const posBlend = err > 8 ? 0.5 : err > 2 ? 0.3 : 0.18;
+        this.position.lerp(this.targetPosition, posBlend);
+        this.velocity.lerp(this.targetVelocity, 0.45);
+
+        this.visualOffset.set(
+          oldX - this.position.x,
+          oldY - this.position.y,
+          oldZ - this.position.z
+        );
+        if (this.visualOffset.lengthSq() > 14 * 14) {
+          this.visualOffset.setLength(14);
+        }
       }
       this.hasReceivedPose = true;
     }
-    if (pkt.vx !== undefined) {
-      this.targetVelocity.set(pkt.vx, pkt.vy, pkt.vz);
-    }
+
     if (pkt.y !== undefined) this.yaw = pkt.y;
     if (pkt.p !== undefined) this.pitch = pkt.p;
-    if (pkt.hp !== undefined) this.hp = pkt.hp;
-    if (pkt.a !== undefined) this.alive = Boolean(pkt.a);
+    if (pkt.hp !== undefined && now >= this.predictedHitUntil) {
+      this.hp = pkt.hp;
+    }
+    if (pkt.a !== undefined) {
+      const nextAlive = Boolean(pkt.a);
+      if (now >= this.predictedHitUntil || !nextAlive) {
+        this.alive = nextAlive;
+      }
+    }
     if (pkt.k !== undefined) this.kills = pkt.k;
     if (pkt.d !== undefined) this.deaths = pkt.d;
     if (pkt.w) this.weapon = pkt.w;
@@ -218,17 +264,27 @@ export class RemotePlayer {
 
     if (pkt.g && pkt.gx !== undefined) {
       this._tmpTarget.set(pkt.gx, pkt.gy, pkt.gz);
+      const cfg = playerPhysicsCfg || this._tmpDummyCfg;
       if (!this.grappleGun.isGrappling()) {
-        this.grappleGun.startGrapple(this.position, this._tmpTarget, this._tmpNormal, this._tmpDummyCfg);
+        this.grappleGun.startGrapple(this.position, this._tmpTarget, this._tmpNormal, cfg);
       } else {
         this.grappleGun.grapplePoint.copy(this._tmpTarget);
       }
+      if (pkt.gi > 0) this.grappleGun.initialDistance = pkt.gi;
     } else if (this.grappleGun.isGrappling()) {
       this.grappleGun.stopGrapple();
     }
 
-    this.lastPoseAt = performance.now();
+    this.lastPoseAt = now;
     this._redrawTag();
+  }
+
+  predictDamage(dmg, holdMs = 340) {
+    this.hitFlashTimer = 0.14;
+    this.hp = Math.max(0, this.hp - dmg);
+    this.predictedHitUntil = performance.now() + holdMs;
+    this._redrawTag();
+    return this.hp <= 0;
   }
 
   triggerHitFlash() {
@@ -245,23 +301,78 @@ export class RemotePlayer {
     this.swordPivot.visible = true;
   }
 
-  update(dt, ropeConfig) {
+  update(dt, ropeConfig, colliders = null, playerCfg = null, physicsCfg = null) {
     this.root.visible = this.alive && this.hasReceivedPose;
     if (!this.alive || !this.hasReceivedPose) {
       this.grappleGun.stopGrapple();
       this.ropeVisual.update(dt, ropeConfig);
       this.swordPivot.visible = false;
+      this.visualOffset.set(0, 0, 0);
       return;
     }
 
-    // Light dead-reckoning extrapolation capped at 120ms for silky smooth swinging
-    const staleness = Math.min(0.12, (performance.now() - this.lastPoseAt) / 1000);
-    this.velocity.lerp(this.targetVelocity, Math.min(1, dt * 16));
-    this._tmpTarget.copy(this.targetPosition).addScaledVector(this.targetVelocity, staleness * 0.65);
+    // Continuous smooth physics prediction every render frame (zero sawtooth ticking!)
+    const staleness = (performance.now() - this.lastPoseAt) / 1000;
+    if (staleness < 0.25) {
+      if (physicsCfg) {
+        this.velocity.y -= physicsCfg.gravity * dt;
+      }
+      if (this.grappleGun.isGrappling() && playerCfg) {
+        this.grappleGun.computeSpringForce(this.position, this.velocity, playerCfg, this._springForce);
+        const maxAccel = 480;
+        if (this._springForce.lengthSq() > maxAccel * maxAccel) {
+          this._springForce.setLength(maxAccel);
+        }
+        this.velocity.addScaledVector(this._springForce, dt);
+      }
+      const maxSpd = 56;
+      if (this.velocity.lengthSq() > maxSpd * maxSpd) {
+        this.velocity.setLength(maxSpd);
+      }
+      this.position.addScaledVector(this.velocity, dt);
+    }
 
-    const alpha = Math.min(1, dt * 18);
-    this.position.lerp(this._tmpTarget, alpha);
-    this.root.position.copy(this.position);
+    if (this.position.y < this.radius) {
+      this.position.y = this.radius;
+      if (this.velocity.y < 0) this.velocity.y = 0;
+    }
+
+    // Lightweight building collision clamp during extrapolation
+    if (colliders) {
+      const r = this.radius;
+      const p = this.position;
+      for (let i = 0; i < colliders.length; i++) {
+        const b = colliders[i];
+        if (p.x + r < b.min.x || p.x - r > b.max.x || p.y + r < b.min.y || p.y - r > b.max.y || p.z + r < b.min.z || p.z - r > b.max.z) continue;
+        const cx = Math.max(b.min.x, Math.min(p.x, b.max.x));
+        const cy = Math.max(b.min.y, Math.min(p.y, b.max.y));
+        const cz = Math.max(b.min.z, Math.min(p.z, b.max.z));
+        const dx = p.x - cx;
+        const dy = p.y - cy;
+        const dz = p.z - cz;
+        const distSq = dx * dx + dy * dy + dz * dz;
+        if (distSq < r * r && distSq > 1e-6) {
+          const dist = Math.sqrt(distSq);
+          const pen = r - dist;
+          p.x += (dx / dist) * pen;
+          p.y += (dy / dist) * pen;
+          p.z += (dz / dist) * pen;
+        }
+      }
+    }
+
+    // Smoothly decay visual reconciliation offset
+    if (this.visualOffset.lengthSq() > 1e-6) {
+      this.visualOffset.multiplyScalar(Math.exp(-16 * dt));
+    } else {
+      this.visualOffset.set(0, 0, 0);
+    }
+
+    this.root.position.set(
+      this.position.x + this.visualOffset.x,
+      this.position.y + this.visualOffset.y,
+      this.position.z + this.visualOffset.z
+    );
 
     const spd = this.velocity.length();
     if (spd > 0.3) {

@@ -240,6 +240,12 @@ let hitMarkerTimer = 0;
 let damageFlashTimer = 0;
 let lastCitySig = '';
 let pendingBroadcastTimer = null;
+let poseSeq = 0;
+let snapSeq = 0;
+let lastSnapSeq = -1;
+let hitSeqCounter = 0;
+const pendingBotHits = new Map(); // hitSeq -> { botIdx, predictedKilled }
+const predictedRemoteKills = new Set(); // victimId recently predicted dead by us
 
 function getCitySignature(c) {
   return [
@@ -554,18 +560,24 @@ const net = new P2PNetwork({
   onRemotePose: (pkt, peerId) => {
     if (!peerId || peerId === net.selfId) return;
     const rp = getOrCreateRemote(peerId, pkt.n || 'PLAYER');
-    if (rp) rp.applyPose(pkt, config.player.maxHp);
+    const halfRttSec = Math.min(0.12, ((net.rttMs || 0) * 0.5) / 1000);
+    if (rp) rp.applyPose(pkt, config.player.maxHp, halfRttSec, config.player);
   },
   onSnapshot: (snap) => {
     if (!isGuest() || !snap) return;
+    if (snap.seq !== undefined) {
+      if (snap.seq <= lastSnapSeq && lastSnapSeq - snap.seq < 1000) return;
+      lastSnapSeq = snap.seq;
+    }
     if (Array.isArray(snap.bots)) {
       if (bots.length !== snap.bots.length) {
         config.sim.botCount = snap.bots.length;
         syncBotCountSliders();
         syncBotCount();
       }
+      const halfRttSec = Math.min(0.12, ((net.rttMs || 0) * 0.5) / 1000);
       for (let i = 0; i < snap.bots.length; i++) {
-        if (bots[i]) bots[i].applyNetState(snap.bots[i], config.ai.maxHp);
+        if (bots[i]) bots[i].applyNetState(snap.bots[i], config.ai.maxHp, config.physics, halfRttSec);
       }
     }
   },
@@ -769,21 +781,47 @@ function handleNetEvent(msg, fromPeerId) {
 
   if (msg.t === 'hitBot' && isHost()) {
     const bot = bots[msg.botIdx];
-    if (!bot || !bot.alive) return;
+    if (!bot) return;
+    if (!bot.alive) {
+      net.sendReliable({ t: 'hitConfirm', hitSeq: msg.hitSeq, botIdx: msg.botIdx, killed: false, alreadyDead: true, botHp: 0 }, fromPeerId);
+      return;
+    }
     const killed = bot.takeDamage(msg.dmg, new THREE.Vector3(...msg.dir), msg.kb);
+    bot.lastAppliedHitSeq = msg.hitSeq || 0;
     if (killed) bot.respawnTimer = config.ai.respawnDelay;
-    net.sendReliable({ t: 'hitConfirm', botIdx: msg.botIdx, killed }, fromPeerId);
+    net.sendReliable({ t: 'hitConfirm', hitSeq: msg.hitSeq, botIdx: msg.botIdx, killed, botHp: Math.ceil(bot.hp) }, fromPeerId);
     return;
   }
 
   if (msg.t === 'hitConfirm') {
-    flashHitMarker(msg.killed);
-    if (msg.killed) {
-      player.kills++;
-      player.addShake(0.22);
-      playKillSound();
+    const pending = msg.hitSeq !== undefined ? pendingBotHits.get(msg.hitSeq) : null;
+    if (pending) {
+      pendingBotHits.delete(msg.hitSeq);
+      // Reconcile optimistic kill count only if Host disagreed!
+      if (pending.predictedKilled && !msg.killed) {
+        player.kills = Math.max(0, player.kills - 1);
+      } else if (!pending.predictedKilled && msg.killed) {
+        player.kills++;
+        flashHitMarker(true);
+        player.addShake(0.22);
+        playKillSound();
+      }
+      const bot = bots[msg.botIdx];
+      if (bot && typeof msg.botHp === 'number' && msg.botHp > 0 && !msg.killed) {
+        bot.hp = Math.min(config.ai.maxHp, msg.botHp);
+        bot.alive = true;
+        bot.root.visible = true;
+        bot.predictedHitUntil = 0;
+      }
     } else {
-      sound.play('hit', { gain: 0.5, pitchJitter: 0.08, maxDuration: 0.25 });
+      flashHitMarker(msg.killed);
+      if (msg.killed) {
+        player.kills++;
+        player.addShake(0.22);
+        playKillSound();
+      } else {
+        sound.play('hit', { gain: 0.5, pitchJitter: 0.08, maxDuration: 0.25 });
+      }
     }
     return;
   }
@@ -824,10 +862,13 @@ function handleNetEvent(msg, fromPeerId) {
       net.sendReliable(msg, null, fromPeerId);
     }
     if (msg.killerId === net.selfId) {
-      player.kills++;
-      flashHitMarker(true);
-      player.addShake(0.28);
-      playKillSound();
+      const alreadyPredicted = predictedRemoteKills.delete(msg.victimId);
+      if (!alreadyPredicted) {
+        player.kills++;
+        flashHitMarker(true);
+        player.addShake(0.28);
+        playKillSound();
+      }
       pushKillFeed(`YOU ✕ ${msg.victimName}`, 'self');
     } else {
       pushKillFeed(`${msg.killerName} ✕ ${msg.victimName}`);
@@ -1078,6 +1119,11 @@ async function leaveOnlineRoom() {
   hideNetBanner();
   await net.disconnect();
   clearAllRemotes();
+  poseSeq = 0;
+  snapSeq = 0;
+  lastSnapSeq = -1;
+  pendingBotHits.clear();
+  predictedRemoteKills.clear();
   roomActiveBox.classList.add('hidden');
   lobbyControls.classList.remove('hidden');
   syncGuestLocks();
@@ -1432,6 +1478,9 @@ let fpsTimer = 0;
 let poseSendAccum = 0;
 let snapSendAccum = 0;
 
+function r3(n) {
+  return Math.round((Number(n) || 0) * 1000) / 1000;
+}
 function r2(n) {
   return Math.round((Number(n) || 0) * 100) / 100;
 }
@@ -1520,15 +1569,27 @@ function animate(now) {
     onGrapple: () => sound.play('grapple', { gain: 0.48, pitchJitter: 0.09, maxDuration: 0.45 }),
     onPlayerHitBot: (bot, dmg, dir, kb) => {
       if (guestMode) {
-        // Optimistic hitmarker + ask Host to apply authoritative damage
+        // Full Client-Side Prediction: instant knockback, flash, particles, hitmarker & kill sound!
+        const hitSeq = ++hitSeqCounter;
+        const predictedKilled = bot.predictDamage(dmg, dir, kb, hitSeq);
+        pendingBotHits.set(hitSeq, { botIdx: bot.index, predictedKilled });
+        flashHitMarker(predictedKilled);
+        if (predictedKilled) {
+          player.kills++;
+          player.addShake(0.22);
+          playKillSound();
+        } else {
+          sound.play('hit', { gain: 0.5, pitchJitter: 0.08, maxDuration: 0.25 });
+        }
         net.sendReliable({
           t: 'hitBot',
+          hitSeq,
           botIdx: bot.index,
           dmg,
-          dir: [r2(dir.x), r2(dir.y), r2(dir.z)],
+          dir: [r3(dir.x), r3(dir.y), r3(dir.z)],
           kb,
         });
-        return undefined;
+        return predictedKilled;
       }
       const killed = bot.takeDamage(dmg, dir, kb);
       flashHitMarker(killed);
@@ -1544,15 +1605,25 @@ function animate(now) {
     },
     onPlayerHitRemote: (rp, dmg, dir, kb) => {
       if (!isMP()) return;
-      flashHitMarker(false);
-      sound.play('hit', { gain: 0.55, pitchJitter: 0.07, maxDuration: 0.22 });
+      // Full Client-Side Prediction for PvP hits: instant HP bar drop, flash & kill feel!
+      const predictedKill = rp.predictDamage(dmg);
+      flashHitMarker(predictedKill);
+      if (predictedKill) {
+        predictedRemoteKills.add(rp.id);
+        player.kills++;
+        player.addShake(0.28);
+        playKillSound();
+        setTimeout(() => predictedRemoteKills.delete(rp.id), 2500);
+      } else {
+        sound.play('hit', { gain: 0.55, pitchJitter: 0.07, maxDuration: 0.22 });
+      }
       net.sendReliable(
         {
           t: 'damagePlayer',
           targetId: rp.id,
           attackerId: net.selfId,
           dmg,
-          dir: [r2(dir.x), r2(dir.y), r2(dir.z)],
+          dir: [r3(dir.x), r3(dir.y), r3(dir.z)],
           kb,
         },
         hostMode ? rp.id : null
@@ -1660,7 +1731,7 @@ function animate(now) {
     }
   }
 
-  // 3. Fixed-timestep physics substeps
+  // 3. Fixed-timestep 120 Hz physics substeps (Host runs full AI; Guest runs CSP physics on bots!)
   physicsAccum += dt;
   let steps = 0;
   while (physicsAccum >= FIXED_DT && steps < 8) {
@@ -1673,6 +1744,11 @@ function animate(now) {
         bots[i].savePrevState();
         bots[i].stepPhysics(FIXED_DT, splineSampler, navGraph, cityGen.buildingColliders, aiTargets, config);
       }
+    } else {
+      for (let i = 0; i < bots.length; i++) {
+        bots[i].savePrevState();
+        bots[i].stepPredictedPhysics(FIXED_DT, cityGen.buildingColliders, config);
+      }
     }
     physicsAccum -= FIXED_DT;
     steps++;
@@ -1683,12 +1759,12 @@ function animate(now) {
   // 4. Projectiles
   projectiles.update(dt, cityGen.buildingColliders, isPlayingChase ? player : null, bots, hitCallbacks, remotePlayersList);
 
-  // 5. Visuals & camera
+  // 5. Visuals & camera (smooth 120Hz interpolation on both Host & Guest!)
   for (let i = 0; i < bots.length; i++) {
-    bots[i].updateVisuals(dt, config.rope, guestMode ? 1 : interpAlpha);
+    bots[i].updateVisuals(dt, config.rope, interpAlpha);
   }
   for (let i = 0; i < remotePlayersList.length; i++) {
-    remotePlayersList[i].update(rawDt, config.rope);
+    remotePlayersList[i].update(rawDt, config.rope, cityGen.buildingColliders, config.player, config.physics);
   }
   if (isPlayingChase) {
     player.updateVisuals(rawDt, cityGen.buildingColliders, interpAlpha);
@@ -1696,43 +1772,45 @@ function animate(now) {
     updateSplineCamera(rawDt);
   }
 
-  // 6. Network pose & Host bot snapshot send (25 Hz / 20 Hz)
+  // 6. Network pose & Host bot snapshot send (40 Hz pose / 30 Hz bot snap with seq guards)
   if (isMP()) {
     poseSendAccum += rawDt;
-    if (poseSendAccum >= 0.04) {
+    if (poseSendAccum >= 0.025) {
       poseSendAccum = 0;
       const g = player.grappleGun.isGrappling();
       const gp = g ? player.grappleGun.getGrapplePoint() : null;
       net.sendPose({
+        seq: ++poseSeq,
         n: getCallsign(),
-        px: r2(player.position.x),
-        py: r2(player.position.y),
-        pz: r2(player.position.z),
-        vx: r2(player.velocity.x),
-        vy: r2(player.velocity.y),
-        vz: r2(player.velocity.z),
-        y: r2(player.yaw),
-        p: r2(player.pitch),
+        px: r3(player.position.x),
+        py: r3(player.position.y),
+        pz: r3(player.position.z),
+        vx: r3(player.velocity.x),
+        vy: r3(player.velocity.y),
+        vz: r3(player.velocity.z),
+        y: r3(player.yaw),
+        p: r3(player.pitch),
         hp: Math.ceil(player.hp),
         a: player.alive && isPlayingChase ? 1 : 0,
         k: player.kills,
         d: player.deaths,
         w: config.player.weapon,
         g: g ? 1 : 0,
-        gx: g ? r2(gp.x) : 0,
-        gy: g ? r2(gp.y) : 0,
-        gz: g ? r2(gp.z) : 0,
+        gx: g ? r3(gp.x) : 0,
+        gy: g ? r3(gp.y) : 0,
+        gz: g ? r3(gp.z) : 0,
+        gi: g ? r3(player.grappleGun.initialDistance) : 0,
       });
     }
     if (hostMode && net.guests.size > 0) {
       snapSendAccum += rawDt;
-      if (snapSendAccum >= 0.05) {
+      if (snapSendAccum >= 0.033) {
         snapSendAccum = 0;
         const botStates = new Array(bots.length);
         for (let i = 0; i < bots.length; i++) {
           botStates[i] = bots[i].getNetState();
         }
-        net.sendSnapshot({ bots: botStates });
+        net.sendSnapshot({ seq: ++snapSeq, bots: botStates });
       }
     }
   }

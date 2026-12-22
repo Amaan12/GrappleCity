@@ -14,7 +14,7 @@ export const NET_CFG = {
   APP_ID: 'grapplecity-p2p-v1',
   PROTOCOL: 1,
   MAX_PLAYERS: 8,
-  TICK_MS: 40, // 25 Hz pose & snapshot cap
+  TICK_MS: 25, // 40 Hz pose / 30 Hz bot snapshot cap
   HEARTBEAT_MS: 1500,
   HOST_TIMEOUT_MS: 7000,
   ICE_TIMEOUT_MS: 25000,

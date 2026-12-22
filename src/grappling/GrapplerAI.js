@@ -111,6 +111,10 @@ export class GrapplerAI {
     this.swordSwingDir = 1;
     this.personalSampler = null;
     this.hitFlashTimer = 0;
+    this.visualOffset = new THREE.Vector3();
+    this.predictedHitUntil = 0;
+    this.lastHitSeq = 0;
+    this.lastAppliedHitSeq = 0;
 
     // Smart AI personality per bot (flank side, strafe cadence, dodge cooldown, rusher role)
     this.isRusher = index % 3 === 0;
@@ -291,69 +295,197 @@ export class GrapplerAI {
   }
 
   /**
+   * Client-side prediction for Guest hits on a bot (0ms knockback, flash, HP & kill response).
+   * Stamps predictedHitUntil so stale in-flight snapshots don't undo the hit before Host acks.
+   */
+  predictDamage(amount, hitDir, knockback, hitSeq, holdMs = 380) {
+    if (!this.alive) return false;
+    this.hp = Math.max(0, this.hp - amount);
+    this.velocity.addScaledVector(hitDir, knockback);
+    this.velocity.y += knockback * 0.25;
+    this.hitFlashTimer = 0.1;
+    this.predictedHitUntil = performance.now() + holdMs;
+    this.lastHitSeq = hitSeq;
+
+    if (this.hp <= 0) {
+      this.alive = false;
+      this.grappleGun.stopGrapple();
+      this.root.visible = false;
+      this.swordPivot.visible = false;
+      this.swordSwingAge = -1;
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Compact network snapshot state for Host -> Guest bot synchronization.
    */
   getNetState() {
-    const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const r3 = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
     const g = this.grappleGun.isGrappling();
     const gp = g ? this.grappleGun.getGrapplePoint() : null;
     return [
-      r2(this.position.x),
-      r2(this.position.y),
-      r2(this.position.z),
-      r2(this.velocity.x),
-      r2(this.velocity.y),
-      r2(this.velocity.z),
+      r3(this.position.x),
+      r3(this.position.y),
+      r3(this.position.z),
+      r3(this.velocity.x),
+      r3(this.velocity.y),
+      r3(this.velocity.z),
       this.alive ? 1 : 0,
       Math.ceil(this.hp),
       g ? 1 : 0,
-      g ? r2(gp.x) : 0,
-      g ? r2(gp.y) : 0,
-      g ? r2(gp.z) : 0,
+      g ? r3(gp.x) : 0,
+      g ? r3(gp.y) : 0,
+      g ? r3(gp.z) : 0,
+      g ? r3(this.grappleGun.initialDistance) : 0,
+      this.lastAppliedHitSeq || 0,
     ];
   }
 
   /**
-   * Applies a Host snapshot state onto a Guest's bot instance (smooth lerp + grapple rope sync).
+   * Reconciles a Host snapshot onto a Guest's 120Hz predicted bot without visual snapping or ticking.
    */
-  applyNetState(s, maxHp = 100) {
+  applyNetState(s, maxHp = 100, physicsConfig = null, halfRttSec = 0) {
     if (!s || s.length < 9) return;
+    const now = performance.now();
     const wasAlive = this.alive;
-    this.alive = Boolean(s[6]);
-    this.hp = Math.min(maxHp, s[7]);
-    this.root.visible = this.alive;
+    const serverAlive = Boolean(s[6]);
+    const serverHp = Math.min(maxHp, s[7]);
+    const holdPredicted = now < this.predictedHitUntil;
+
+    if (!holdPredicted) {
+      this.alive = serverAlive;
+      this.hp = serverHp;
+      this.root.visible = this.alive;
+    } else if (!serverAlive && this.alive) {
+      // Server confirmed death sooner than predicted
+      this.alive = false;
+      this.hp = 0;
+      this.root.visible = false;
+    }
 
     if (!this.alive) {
       if (wasAlive) {
         this.grappleGun.stopGrapple();
         this.swordPivot.visible = false;
+        this.visualOffset.set(0, 0, 0);
       }
       return;
     }
 
-    const tx = s[0];
-    const ty = s[1];
-    const tz = s[2];
-    const distSq = (tx - this.position.x) ** 2 + (ty - this.position.y) ** 2 + (tz - this.position.z) ** 2;
-    this.prevPosition.copy(this.position);
-    if (!wasAlive || distSq > 36 * 36) {
+    // Half-RTT forward extrapolation so Guest predicts the Host's current instant
+    const ext = Math.max(0, Math.min(0.12, halfRttSec));
+    const svx = s[3];
+    const svy = s[4];
+    const svz = s[5];
+    const tx = s[0] + svx * ext;
+    const ty = s[1] + svy * ext;
+    const tz = s[2] + svz * ext;
+
+    if (!wasAlive) {
       this.position.set(tx, ty, tz);
       this.prevPosition.copy(this.position);
       this.renderPosition.copy(this.position);
+      this.velocity.set(svx, svy, svz);
+      this.visualOffset.set(0, 0, 0);
     } else {
-      this.position.lerp(this._targetWorldPos.set(tx, ty, tz), 0.45);
+      const ex = tx - this.position.x;
+      const ey = ty - this.position.y;
+      const ez = tz - this.position.z;
+      const errSq = ex * ex + ey * ey + ez * ez;
+
+      if (errSq > 26 * 26) {
+        // Respawn or huge warp -> hard snap
+        this.position.set(tx, ty, tz);
+        this.prevPosition.copy(this.position);
+        this.renderPosition.copy(this.position);
+        this.velocity.set(svx, svy, svz);
+        this.visualOffset.set(0, 0, 0);
+      } else if (!holdPredicted) {
+        // Soft physics blend + visualOffset compensation so rendered ball NEVER ticks!
+        const oldX = this.position.x + this.visualOffset.x;
+        const oldY = this.position.y + this.visualOffset.y;
+        const oldZ = this.position.z + this.visualOffset.z;
+
+        const errLen = Math.sqrt(errSq);
+        const posBlend = errLen > 6 ? 0.45 : errLen > 1.5 ? 0.28 : 0.16;
+        this.position.x += ex * posBlend;
+        this.position.y += ey * posBlend;
+        this.position.z += ez * posBlend;
+        this.prevPosition.x += ex * posBlend;
+        this.prevPosition.y += ey * posBlend;
+        this.prevPosition.z += ez * posBlend;
+
+        const velBlend = errLen > 6 ? 0.65 : 0.35;
+        this.velocity.x += (svx - this.velocity.x) * velBlend;
+        this.velocity.y += (svy - this.velocity.y) * velBlend;
+        this.velocity.z += (svz - this.velocity.z) * velBlend;
+
+        // Keep visual continuity identical on the frame the packet arrives
+        this.visualOffset.set(
+          oldX - this.position.x,
+          oldY - this.position.y,
+          oldZ - this.position.z
+        );
+        if (this.visualOffset.lengthSq() > 14 * 14) {
+          this.visualOffset.setLength(14);
+        }
+      }
     }
-    this.velocity.set(s[3], s[4], s[5]);
 
     if (s[8]) {
       this._hitPt.set(s[9], s[10], s[11]);
+      const pCfg = physicsConfig || { maxDistanceRatio: 0.725, minDistanceRatio: 0.2 };
       if (!this.grappleGun.isGrappling()) {
-        this.grappleGun.startGrapple(this.position, this._hitPt, this._worldUp, { maxDistanceRatio: 0.725, minDistanceRatio: 0.2 });
+        this.grappleGun.startGrapple(this.position, this._hitPt, this._worldUp, pCfg);
       } else {
         this.grappleGun.grapplePoint.copy(this._hitPt);
       }
+      if (s[12] > 0) {
+        this.grappleGun.initialDistance = s[12];
+      }
     } else if (this.grappleGun.isGrappling()) {
       this.grappleGun.stopGrapple();
+    }
+  }
+
+  /**
+   * 120 Hz client-side physics prediction for Guests between Host snapshots.
+   * Uses the exact same gravity, SpringJoint grapple pendulum, damping, and wall collisions!
+   */
+  stepPredictedPhysics(dt, colliders, config) {
+    if (!this.alive) return;
+
+    this.velocity.y -= config.physics.gravity * dt;
+
+    if (this.grappleGun.isGrappling()) {
+      this.grappleGun.computeSpringForce(this.position, this.velocity, config.physics, this._springForce);
+      const maxAccel = 450;
+      if (this._springForce.lengthSq() > maxAccel * maxAccel) {
+        this._springForce.setLength(maxAccel);
+      }
+      this.velocity.addScaledVector(this._springForce, dt);
+    }
+
+    const dampFactor = Math.max(0, 1 - config.physics.linearDamping * dt);
+    this.velocity.multiplyScalar(dampFactor);
+
+    const maxSpeed = 48;
+    const spdSq = this.velocity.lengthSq();
+    if (spdSq > maxSpeed * maxSpeed) {
+      this.velocity.multiplyScalar(maxSpeed / Math.sqrt(spdSq));
+    }
+
+    this.position.addScaledVector(this.velocity, dt);
+
+    if (this.position.y < this.radius + 0.05) {
+      this.position.y = this.radius + 0.05;
+      if (this.velocity.y < 0) this.velocity.y *= -0.4;
+    }
+
+    if (config.physics.enableCollision && colliders) {
+      this._resolveBuildingCollisions(colliders);
     }
   }
 
@@ -849,7 +981,20 @@ export class GrapplerAI {
       this.ropeVisual.update(dt, ropeConfig);
       return;
     }
-    this.renderPosition.lerpVectors(this.prevPosition, this.position, alpha);
+    if (this.hitFlashTimer > 0) {
+      this.hitFlashTimer -= dt;
+      this.material.emissive.setHex(0xffffff);
+      this.material.emissiveIntensity = 0.65 * Math.max(0, this.hitFlashTimer / 0.1);
+    } else {
+      this.material.emissiveIntensity = 0;
+    }
+    // Exponentially decay reconciliation offset so network corrections are imperceptibly smooth
+    if (this.visualOffset.lengthSq() > 1e-6) {
+      this.visualOffset.multiplyScalar(Math.exp(-15 * dt));
+    } else {
+      this.visualOffset.set(0, 0, 0);
+    }
+    this.renderPosition.lerpVectors(this.prevPosition, this.position, alpha).add(this.visualOffset);
     this.root.position.copy(this.renderPosition);
     // Subtle rolling rotation so the minimalist ceramic seams shine during swings
     this.ballMesh.rotation.x -= (this.velocity.z * dt) / this.radius * 0.35;
